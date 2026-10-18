@@ -85,3 +85,24 @@ def test_blind_recovery(camera):
     sl = slice(12, -12)
     rel = lambda img: np.sqrt(((img - truth)[:, sl, sl] ** 2).mean()) / truth[:, sl, sl].std()
     assert rel(dec.target_image().numpy()) < 0.5 * rel(np.broadcast_to(data.mean(0), truth.shape))
+
+
+def test_initial_object_is_gap_filled_mean():
+    """The object starts from the frame mean (each channel's missing pixels filled), not zero."""
+    data, masks, wl, obj, gain, rvar = simulate('bayer')
+    dec = PatchMFBD(data, masks, TEL, wl, gain=gain, read_variance=rvar, device='cpu')
+    mean = data.mean(0)
+    o = dec.obj.numpy()
+    assert np.allclose(o * masks, mean[None] * masks, atol=1e-4)   # observed pixels kept
+    assert np.all(o.reshape(3, -1).std(1) > 0.5 * mean.std())       # gaps filled, not zero
+    mono = PatchMFBD(data, np.ones((1,) + data.shape[1:]), TEL, wl[1:2], device='cpu')
+    assert np.allclose(mono.obj.numpy()[0], mean, atol=1e-4)
+
+
+def test_model_frame_matches_forward_model():
+    data, masks, wl, obj, gain, rvar = simulate('bayer')
+    dec = PatchMFBD(data, masks, TEL, wl, gain=gain, read_variance=rvar, device='cpu')
+    dec.obj = torch.tensor(obj)
+    dec.modes[:] = 0.1
+    m = torch.fft.ifft2(dec.otf(dec.modes[2:3], dec.shifts[2:3])[0] * torch.fft.fft2(dec.obj)).real
+    assert torch.allclose(dec.model_frame(2), (dec.masks * m).sum(0), atol=1e-4)

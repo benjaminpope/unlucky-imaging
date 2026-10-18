@@ -114,8 +114,10 @@ All files go to the work directory (`-o`).
 
 | file | contents |
 |---|---|
-| `mfbd_target.tif` | the restored image, linear float32 (RGB for colour cameras), scaled so the brightest 0.1 % of the planet is ≈ 1 |
-| `mfbd.npz` | unscaled restored image (`target`), the restored object before the ideal-telescope filter (`object`), the plain average of the frames (`mean`), the coverage map, frame list |
+| `mfbd_target.tif` | the restored image, linear float32 (RGB for colour cameras, channels aligned to green), scaled so the brightest 0.1 % of the planet is ≈ 1 |
+| `mfbd_comparison.png` | sharpest single frame, plain mean and restored image on a common linear scale (one per colour, for display only); below them the model of that frame, its z-score residual (data − model)/σ, and the final χ²/N of every patch |
+| `mfbd_loss.png` | χ²/N of every patch after every outer iteration, and its fractional decrease per iteration (has the fit converged?) |
+| `mfbd.npz` | unscaled restored image (`target`), the restored object before the ideal-telescope filter (`object`), the plain average of the frames (`mean`), the coverage map, frame list, channel shifts, χ²/N history per patch, the sharpest frame with its model and noise σ |
 | `mfbd_patches.csv` | per patch: χ²/N before and after fitting, rms wavefront, rms shift, run time |
 | `mfbd.json` | all parameters and a run summary |
 | `aligned_stack.npy`, `prep.json`, `preview.png` | the prepared frames, their metadata and noise calibration, and a quick-look average |
@@ -209,6 +211,16 @@ The fit alternates between two steps, 14 times by default (`--outer`):
   with −a.
 * The first 3 outer iterations fit only the shifts. Registration comes first; otherwise the blurry
   starting object lets the wavefronts absorb image motion and the fit stalls.
+* The object starts from the plain average of the frames (missing colour pixels filled in), not
+  from zero. The object in the zero-weight border is barely constrained by the data, so it stays
+  close to where it started. Started at zero, the flux that seeing blurs into the patch from
+  outside had to be explained by a bright rim along the edge of the fitted region, and these rims
+  showed up as a grid of seams after wavelet sharpening.
+
+One **outer iteration** is one wavefront step (40 Adam steps on every frame's Zernike coefficients
+and shift) followed by one object step (up to 25 conjugate-gradient iterations). `--outer 14`
+therefore means 3 shift-only iterations and 11 full ones. `mfbd_loss.png` shows whether χ²/N has
+stopped falling.
 
 ### 5. The output image
 
@@ -220,6 +232,14 @@ at the cutoff, so there is no ringing. The image is what a single exposure would
 optics, no central obstruction and no atmosphere. Your telescope's real obstruction suppresses
 mid-frequency contrast, and the output restores it. `--target-aperture` shows the result through a
 different ideal aperture; a larger one gives a crisper look but adds no information.
+
+**Colour channels.** Atmospheric dispersion displaces the red and blue images of the planet
+relative to green. Each colour has its own object in the fit, so a fixed colour shift costs
+nothing there, but the output channels are misregistered. After deconvolution the red and blue
+channels are therefore moved onto green by a rigid sub-pixel shift. It is measured by
+cross-correlation refined by least squares around the planet, and applied as a Fourier shift.
+The shifts are printed, stored in `mfbd.json` (`channel_shifts_px`) and in `mfbd.npz`.
+`--no-align-channels` keeps the channels as fitted.
 
 The patches are blended with smooth (raised-cosine) weights. At the edge of the deconvolved region
 the result fades into the plain average over the patch overlap, so there are no visible seams.
@@ -258,12 +278,13 @@ diffraction cutoff marked.
 |---|---|---|
 | `--keep` | 1000 | more frames give lower noise at roughly linear cost in time. MFBD models each frame's blur, so it can use poorer frames than lucky imaging would. |
 | `--frames` | all kept | deconvolve only the N sharpest prepared frames |
-| `--outer` | 14 | 8 is noticeably less sharp. Check that χ²/N in `mfbd_patches.csv` has stopped falling. |
+| `--outer` | 14 | outer (wavefront + object) iterations, see [the fitting algorithm](#4-the-fitting-algorithm). 8 is noticeably less sharp. Check in `mfbd_loss.png` that χ²/N has stopped falling. |
 | `--jmax` | 15 | must complete a Zernike order: 10, 15, 21, 28 |
 | `--patch`, `--stride` | 64, 32 | keep stride ≈ patch / 2. Must be even for colour cameras. |
 | `--mu` | 1e-3 | larger = smoother, less noise near the resolution limit |
 | `--wavelengths` | 650,530,460 / 550 | see above |
 | `--target-aperture` | your aperture | see "The output image" |
+| `--no-align-channels` | off | keep the colour channels as fitted (no dispersion correction) |
 | `--device` | auto | `cuda`, `mps` or `cpu` |
 
 **Pixel scale and sampling.** For each wavelength the program prints the diffraction cutoff D/λ in
@@ -292,9 +313,14 @@ partial result while it runs. For a first look, use `--frames 200`.
   fit can stall in a local minimum. The restored image is then still better than the average, but
   well short of what perfect knowledge of the wavefronts would give. Prefer frame counts and
   `--keep` values that exclude the worst frames.
-* **Polychromatic blur** within each colour filter, and **atmospheric dispersion**, are not
-  modelled. Use an atmospheric dispersion corrector (ADC) for low planets. Residual dispersion
-  appears as a colour-dependent shift that the per-frame shifts don't separate.
+* **Polychromatic blur** within each colour filter is not modelled. **Atmospheric dispersion**
+  between the colour channels is removed from the output by a rigid shift, but the dispersion
+  smear *within* each filter's band remains. Use an atmospheric dispersion corrector (ADC) for
+  low planets.
+* **Anisoplanatism within a patch.** One blur per frame is assumed for each 64 px patch. On real
+  data the image motion differs between patch centres 32 px apart by roughly 0.5–1 px rms, so each
+  patch's solution is a compromise. Smaller patches follow this better but constrain each
+  wavefront less.
 * **Planet rotation** during the capture is not modelled.
 * **No dark or flat calibration.** Only a constant sky/bias level is subtracted. That is normally
   sufficient for planetary captures with short exposures; fixed-pattern noise or dust shadows
@@ -313,6 +339,10 @@ interpolation (`--demosaic ea`, or `vng`, `bilinear`), or kept raw with `--demos
 ```bash
 unlucky-imaging export ~/Astro/2026-09-26/Saturn/Sat_221530.ser ~/Astro/work/Sat_221530_centred.ser --size 400x400
 ```
+
+**Redraw the diagnostic figures** of a finished run (for example after editing the plotting code):
+`unlucky-imaging plot ~/Astro/work/Sat_221530` (add `--half even`/`odd` or `--tag` as for the run).
+Runs made before the figures existed get the comparison panels that their outputs allow.
 
 **Synthetic test video.** This generates a video of a planet-like object with known truth,
 simulated atmospheric seeing, photon and read noise, in raw Bayer or mono format. The true object

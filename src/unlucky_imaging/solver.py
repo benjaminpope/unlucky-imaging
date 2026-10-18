@@ -49,6 +49,9 @@ Alternating minimisation:
   coefficients resolves the sign ambiguity of even Zernike modes.
 * The first few outer iterations fit shifts only: registration first, otherwise the blurry initial
   object lets the wavefronts absorb image motion and the joint problem stalls.
+* The object starts from the mean of the frames (missing colour pixels filled), not from zero.
+  The free border pixels are barely constrained, so CG leaves them near their start; at zero they
+  force a bright rim on the patch interior's edge, which shows up as seams between patches.
 
 Output
 ------
@@ -198,7 +201,25 @@ class PatchMFBD:
 
         self.modes = torch.zeros(self.K, len(self.js), device=dev)  # radians rms at lam_ref
         self.shifts = torch.zeros(self.K, 2, device=dev)             # px
-        self.obj = torch.zeros(self.C, N, N, device=dev)
+        self.obj = self.initial_object()
+
+    def initial_object(self):
+        """Starting objects (C, N, N): the temporal mean of the frames, with each channel's missing
+        pixels filled by normalised convolution with a 3x3 bilinear kernel (plain mean for mono).
+
+        The start matters for the zero-weight border: CG barely moves those weakly constrained
+        pixels, so starting them at zero leaves the flux blurred in from outside the patch to be
+        explained by a bright rim on the interior edge, which shows as seams between patches.
+        """
+        mean = self.data.mean(0)
+        k = torch.tensor([1.0, 2.0, 1.0], device=self.device)
+        k = (k[:, None] * k[None, :])[None, None]
+
+        def smooth(img):  # periodic padding, consistent with the FFT model; keeps the Bayer parity
+            return torch.nn.functional.conv2d(torch.nn.functional.pad(img[:, None], (1, 1, 1, 1), mode='circular'),
+                                              k)[:, 0]
+        filled = smooth(self.masks * mean[None]) / torch.clamp(smooth(self.masks), min=1e-6)
+        return self.masks * mean[None] + (1 - self.masks) * filled
 
     # ------------------------------------------------------------------ forward model
     def otf(self, modes, shifts):
@@ -330,3 +351,10 @@ class PatchMFBD:
         """Objects as imaged by an ideal unobstructed telescope, (C, N, N)."""
         with torch.no_grad():
             return torch.fft.ifft2(torch.fft.fft2(self.obj) * self.target_otf).real
+
+    def model_frame(self, k=0):
+        """Forward model of frame k as the camera records it, (N, N): the sum over channels of
+        mask * (object convolved with that frame's PSF and shift)."""
+        with torch.no_grad():
+            h = self.otf(self.modes[k:k + 1], self.shifts[k:k + 1])[0]
+            return (self.masks * torch.fft.ifft2(h * torch.fft.fft2(self.obj)).real).sum(0)

@@ -5,6 +5,7 @@ Commands
   deconvolve  multi-frame blind deconvolution of a prepared stack
   run         prep followed by deconvolve (optionally also the FRC resolution check)
   frc         Fourier ring correlation between even- and odd-frame reconstructions
+  plot        (re)draw the diagnostic figures of a deconvolution run
   export      write a planet-centred, cropped SER video (for stacking in other software)
   synthetic   generate a synthetic planetary video with known truth (for testing)
 """
@@ -69,6 +70,9 @@ def _add_deconv_args(p):
                    help='aperture in mm of the ideal telescope the output is shown through (default: --aperture)')
     g.add_argument('--threshold', type=float, default=0.1,
                    help='patches fainter than this fraction of the brightest are left undeconvolved (default 0.1)')
+    g.add_argument('--no-align-channels', dest='align', action='store_false',
+                   help='colour cameras: keep the restored channels as fitted (default: align R and B to G '
+                        'with a rigid sub-pixel shift, removing atmospheric dispersion)')
     g.add_argument('--device', help='torch device (cuda, mps, cpu); default: the fastest available')
     g.add_argument('--tag', default='', help='suffix for the output file names')
 
@@ -85,7 +89,7 @@ def _deconv_kwargs(args):
     return dict(telescope=_telescope(args), wavelengths_nm=args.wavelengths, n_frames=args.frames,
                 tag=args.tag, patch=args.patch, stride=args.stride, border=args.border, j_max=args.jmax,
                 n_outer=args.outer, mu=args.mu, target_aperture_mm=args.target_aperture,
-                signal_threshold=args.threshold, device=args.device, log=_log)
+                signal_threshold=args.threshold, device=args.device, align=args.align, log=_log)
 
 
 def _prep_kwargs(args):
@@ -132,6 +136,16 @@ def cmd_frc(args):
         sys.exit(f'error: {even.name} and {odd.name} not found in {wd}; run '
                  '`unlucky-imaging deconvolve ... --half even` and `--half odd` first')
     compare_halves(even, odd, out_dir=wd, key=args.key, log=_log)
+
+
+def cmd_plot(args):
+    from .plots import diagnostic_plots
+    wd = pathlib.Path(args.workdir)
+    stem = f'mfbd{args.tag}' + ('' if args.half == 'all' else f'_{args.half}')
+    if not (wd / f'{stem}.npz').exists():
+        sys.exit(f'error: {stem}.npz not found in {wd}')
+    for p in diagnostic_plots(wd, stem, log=_log):
+        _log(f'wrote {p}')
 
 
 def cmd_export(args):
@@ -190,6 +204,12 @@ def build_parser():
     p.add_argument('--tag', default='')
     p.add_argument('--key', choices=['object', 'target'], default='object')
     p.set_defaults(func=cmd_frc)
+
+    p = sub.add_parser('plot', help='(re)draw the diagnostic figures of a deconvolution run')
+    p.add_argument('workdir')
+    p.add_argument('--tag', default='')
+    p.add_argument('--half', choices=['all', 'even', 'odd'], default='all')
+    p.set_defaults(func=cmd_plot)
 
     p = sub.add_parser('export', help='write a planet-centred, cropped SER video')
     p.add_argument('capture', help='input SER video')

@@ -34,6 +34,10 @@ def test_cli_run_and_frc(tmp_path, camera):
     h, w = prep['crop_size']
     assert img.shape == ((h, w, 3) if camera == 'bayer' else (h, w))
     assert np.isfinite(img).all()
+    assert (work / 'mfbd_comparison.png').exists() and (work / 'mfbd_loss.png').exists()
+    out = np.load(work / 'mfbd.npz')
+    assert out['chi2_history'].shape == (summary['patches_done'], 3)  # --outer 2: 3 object steps
+    assert np.abs(out['channel_shifts']).max() < 0.5  # synthetic data have no dispersion
 
     frc = json.loads((work / 'frc.json').read_text())
     assert len(frc['channels']) == (3 if camera == 'bayer' else 1)
