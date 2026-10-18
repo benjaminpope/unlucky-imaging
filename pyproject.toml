@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "unlucky-imaging"
 version = "0.1.0"
-description = "Multi-frame blind deconvolution for amateur planetary video, for colour (Bayer) and monochrome cameras"
+description = "Multi-frame blind deconvolution for amateur planetary video, for color (Bayer) and monochrome cameras"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Shashank Dholakia" }]

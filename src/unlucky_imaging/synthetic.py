@@ -7,9 +7,9 @@ of the package reads like a real capture.
 
 Forward model, for every frame:
   1. Object: a limb-darkened globe with latitude bands and a thin multi-gap ring, rendered
-     analytically on a 4x finer grid and binned to pixels. Each colour gets its own brightness
+     analytically on a 4x finer grid and binned to pixels. Each color gets its own brightness
      (a warm-toned planet: dimmest in blue). Units are DN before any blurring.
-  2. Atmosphere: a von Karman phase screen at 500 nm, shared by all colours. The phase seen at
+  2. Atmosphere: a von Karman phase screen at 500 nm, shared by all colors. The phase seen at
      wavelength lambda is the screen times 500 nm / lambda, so the Fried parameter grows as
      lambda^(6/5). Every frame sees an independent screen. During the exposure the screen slides
      across the aperture and the frame is the average of `sub_exposures` instantaneous images,
@@ -19,7 +19,7 @@ Forward model, for every frame:
      out of the screen as image motion.
   4. Jitter: the whole image is moved by a random sub-pixel shift (mount and wind shake).
   5. Detector: Poisson photon noise, Gaussian read noise, gain, a constant pedestal and rounding
-     to `bit_depth`. A colour camera samples one colour per pixel through the Bayer pattern.
+     to `bit_depth`. A color camera samples one color per pixel through the Bayer pattern.
 
 Images are (row, column) arrays, row 0 at the top. A positive shift moves the image towards larger
 row / column index. The scene has no sky orientation. Convolutions are done with FFTs on a canvas
@@ -39,8 +39,8 @@ MARGIN_PX = 16           # canvas border around the frame, before adding room fo
 OVERSAMPLE = 4           # object rendering grid is this much finer than the pixel grid
 
 # Relative brightness of the object at 460, 530 and 650 nm; other wavelengths are interpolated.
-_COLOUR_NM = (460.0, 530.0, 650.0)
-_COLOUR_WEIGHT = (0.45, 0.9, 1.0)
+_color_NM = (460.0, 530.0, 650.0)
+_color_WEIGHT = (0.45, 0.9, 1.0)
 
 # Planet geometry, as fractions of the globe radius R (= 0.14 x frame size, so the rings span
 # about 63% of the frame and leave a sky margin). _BANDS: latitude of each
@@ -123,19 +123,19 @@ def _keys_matrix(t, n_src):
 
 
 class _Turbulence:
-    """Von Karman phase screens [rad at 500 nm] and their sampling onto each colour's pupil grid."""
+    """Von Karman phase screens [rad at 500 nm] and their sampling onto each color's pupil grid."""
 
     def __init__(self, r0_m, pupil_dx_m, pupil_half_px, wind_px, n_sub, seed):
         self.r0, self.seed = r0_m, seed
         # Window of the screen that covers the pupil at every sub-exposure (sizes in screen pixels).
-        r_px = pupil_dx_m / SCREEN_DX_M                       # one pupil pixel, per colour
+        r_px = pupil_dx_m / SCREEN_DX_M                       # one pupil pixel, per color
         half = float(np.max(pupil_half_px * r_px))
         step = wind_px / n_sub                                # slide per sub-exposure
         sweep = step * (n_sub - 1)
         self.hh, self.ww = int(np.ceil(2 * half)) + 12, int(np.ceil(2 * half + sweep)) + 12
         self.n = max(SCREEN_N, sfft.next_fast_len(self.ww))
         yc, xc0 = (self.hh - 1) / 2, (self.ww - 1) / 2 - sweep / 2
-        # Separable cubic interpolation of the window onto each colour's pupil grid.
+        # Separable cubic interpolation of the window onto each color's pupil grid.
         self.wy, self.wxt = [], []
         for c in range(len(r_px)):
             off = np.arange(-pupil_half_px[c], pupil_half_px[c] + 1) * r_px[c]
@@ -228,12 +228,12 @@ def make_video(camera='bayer', n_frames=100, size=128, telescope=None, wavelengt
                seed=0):
     """Simulate a planetary video and return it with the truth.
 
-    camera: 'bayer' (raw colour mosaic, three wavelengths ordered R, G, B) or 'mono' (one wavelength).
+    camera: 'bayer' (raw color mosaic, three wavelengths ordered R, G, B) or 'mono' (one wavelength).
     n_frames, size: number of frames and their width = height in pixels (even for 'bayer').
     telescope: optics.Telescope; default 235 mm aperture, 85 mm obstruction, 0.1665 arcsec/px.
     wavelengths_nm: default (650, 530, 460) for 'bayer', (550,) for 'mono'.
     pattern: Bayer pattern of the sensor (ignored for 'mono').
-    r0_cm: Fried parameter at 500 nm; it grows as wavelength^(6/5) for the other colours.
+    r0_cm: Fried parameter at 500 nm; it grows as wavelength^(6/5) for the other colors.
     wind_px_per_frame: how far the turbulence slides across the aperture during one exposure, in
         phase-screen pixels of 2.5 mm (the default 80 is 0.2 m: 10 m/s over a 20 ms exposure).
     sub_exposures: instantaneous images averaged into one frame (>= 1; 1 freezes the wavefront).
@@ -281,8 +281,8 @@ def make_video(camera='bayer', n_frames=100, size=128, telescope=None, wavelengt
     peak_dn = peak_electrons * gain_dn_per_e
 
     with sfft.set_workers(4):
-        # Truth, in DN, scaled so the brightest pixel of any colour in the frame is peak_dn.
-        weight = np.interp(wavelengths_nm, _COLOUR_NM, _COLOUR_WEIGHT)
+        # Truth, in DN, scaled so the brightest pixel of any color in the frame is peak_dn.
+        weight = np.interp(wavelengths_nm, _color_NM, _color_WEIGHT)
         scene = weight[:, None, None] * _render_planet(size, canvas, telescope.pixel_scale_arcsec)
         scene *= peak_dn / scene[:, off:off + size, off:off + size].max()
         scene_ft = sfft.rfft2(scene)
@@ -307,7 +307,7 @@ def make_video(camera='bayer', n_frames=100, size=128, telescope=None, wavelengt
             ramp = np.exp(-2j * np.pi * (fy[None, :, None] * shifts[k0:k1, 0, None, None]
                                          + fx[None, None, :] * shifts[k0:k1, 1, None, None]))
             img = sfft.irfft2(scene_ft[:, None] * ramp[None] * sfft.rfft2(psf), s=(canvas, canvas))[crop]
-            expected = (img * masks).sum(0) if bayer else img[0]       # Bayer: keep one colour per pixel
+            expected = (img * masks).sum(0) if bayer else img[0]       # Bayer: keep one color per pixel
             for k in range(k0, k1):
                 frames[k] = add_detector_noise(expected[k - k0], np.random.default_rng((seed, 2, k)),
                                                gain_dn_per_e, read_noise_e, sky_dn, bit_depth)

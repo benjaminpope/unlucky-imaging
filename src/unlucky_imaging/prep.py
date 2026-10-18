@@ -1,11 +1,11 @@
 """Frame selection, alignment and noise calibration of a raw planetary video.
 
-``prepare`` turns a raw SER capture (monochrome, or raw Bayer from a colour camera) into a small
+``prepare`` turns a raw SER capture (monochrome, or raw Bayer from a color camera) into a small
 stack of the sharpest frames, cut out around the planet and lined up to the pixel, ready for
 multi-frame deconvolution. Nothing is resampled: every frame is moved only by whole pixels, by
-slicing, so each pixel keeps the value the sensor recorded. For a colour camera this matters
-because every pixel sees one colour; moving a frame by an odd number of pixels would put the
-wrong colour filter on every pixel. Shifts are therefore even for a Bayer camera, which keeps the
+slicing, so each pixel keeps the value the sensor recorded. For a color camera this matters
+because every pixel sees one color; moving a frame by an odd number of pixels would put the
+wrong color filter on every pixel. Shifts are therefore even for a Bayer camera, which keeps the
 filter pattern identical in every frame. The leftover sub-pixel offset of each frame is recorded,
 so the deconvolution can start from it.
 
@@ -38,7 +38,7 @@ where (dy, dx) is the whole-pixel shift actually applied. The remainder
 its reference position plus the residual, aligned_j(y, x) ~ reference(y - res_y, x - res_x). The
 residual is within +-1 px for a Bayer camera (even shifts) and +-0.5 px for a mono camera.
 
-Noise model written to ``prep.json`` (per colour channel, in raw data numbers, DN):
+Noise model written to ``prep.json`` (per color channel, in raw data numbers, DN):
 
     variance = gain * (signal - sky) + read_variance
 
@@ -125,7 +125,7 @@ def open_capture(capture, camera='auto', pattern=None, byte_order='auto'):
         raise ValueError(
             f'{path.name} is an RGB/BGR video: the capture program has already demosaiced it, which '
             'cannot be undone. Record the camera\'s raw output instead (mono, or raw Bayer / RAW '
-            'colour mode in the capture program).')
+            'color mode in the capture program).')
     if not (header.is_mono or header.is_bayer):
         raise ValueError(f'{path.name}: unsupported SER ColorID {header.color_id}')
     if pattern is not None:
@@ -365,7 +365,7 @@ def crop_box(reference, window, ic0, jc0, margin, shape, bayer):
     """Fixed crop box (y0, x0, H, W) in native pixels of the reference frame.
 
     The box encloses the planet in the mean reference (pixels above 3% of its peak) plus `margin`
-    native pixels. Its size is even; its origin is even for a Bayer camera so that the colour filter
+    native pixels. Its size is even; its origin is even for a Bayer camera so that the color filter
     pattern is unchanged. It is clamped to lie inside the frame.
     """
     r0, r1, c0, c1 = planet_bbox(reference)
@@ -540,7 +540,7 @@ def display_rgb(rgb, low=None):
 
 
 def write_preview(path, mean, pattern, sky):
-    """Mean of the aligned stack: colour composite and per-channel panels for Bayer, one panel for mono."""
+    """Mean of the aligned stack: color composite and per-channel panels for Bayer, one panel for mono."""
     from matplotlib.figure import Figure
     if pattern is None:
         fig = Figure(figsize=(6.5, 5.5))

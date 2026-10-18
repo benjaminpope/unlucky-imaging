@@ -47,9 +47,9 @@ def test_cli_run_and_frc(tmp_path, camera):
 def test_cli_export_raw_and_rgb(tmp_path):
     capture = tmp_path / 'capture.ser'
     write_ser(capture, make_video(camera='bayer', n_frames=12, size=128, seed=2))
-    for mode, colour_id in (('raw', ser.BAYER_RGGB), ('bilinear', ser.RGB)):
+    for mode, color_id in (('raw', ser.BAYER_RGGB), ('bilinear', ser.RGB)):
         out = tmp_path / f'centred_{mode}.ser'
         main(['export', str(capture), str(out), '--demosaic', mode])
         hdr = ser.read_header(out)
         assert hdr.frame_count == 12
-        assert hdr.color_id in (colour_id,) + ((ser.BAYER_GRBG, ser.BAYER_GBRG, ser.BAYER_BGGR) if mode == 'raw' else ())
+        assert hdr.color_id in (color_id,) + ((ser.BAYER_GRBG, ser.BAYER_GBRG, ser.BAYER_BGGR) if mode == 'raw' else ())

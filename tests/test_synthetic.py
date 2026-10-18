@@ -56,7 +56,7 @@ def test_objects_are_scaled_to_the_requested_peak(bayer):
     assert v['objects'].max() == pytest.approx(500.0, rel=1e-5)
 
 
-def test_object_brightness_differs_per_colour(bayer):
+def test_object_brightness_differs_per_color(bayer):
     peaks = bayer['objects'].max(axis=(1, 2))               # R, G, B
     assert peaks[0] > peaks[1] > peaks[2] > 0.2 * peaks[0]
     assert (bayer['objects'] >= 0).all()
@@ -73,8 +73,8 @@ def test_target_conserves_flux_and_is_smoother_than_objects(bayer):
 
 def test_bayer_site_means_follow_object_brightness(bayer):
     masks = cfa.channel_masks('RGGB', (64, 64)) > 0
-    # Blurring conserves flux, so the mean over the sites of one colour (pedestal removed) is about
-    # the mean of that colour's truth, slightly less because a little light leaves the frame.
+    # Blurring conserves flux, so the mean over the sites of one color (pedestal removed) is about
+    # the mean of that color's truth, slightly less because a little light leaves the frame.
     means = np.array([bayer['frames'][:, m].mean() - bayer['sky_dn'] for m in masks])
     truth = bayer['objects'].mean(axis=(1, 2))
     np.testing.assert_allclose(means, truth, rtol=0.05)
@@ -183,11 +183,11 @@ def test_ideal_conditions_reproduce_the_target_mono():
     assert _misfit(v['frames'], wrong['target'][0]) > 1.8 * good
 
 
-def test_ideal_conditions_reproduce_the_target_in_every_bayer_colour():
+def test_ideal_conditions_reproduce_the_target_in_every_bayer_color():
     v = _near_ideal('bayer', jitter_px=0.0)
     wrong = _near_ideal('bayer', aperture_mm=235.0 * 1.05, jitter_px=0.0)
     masks = cfa.channel_masks('RGGB', (96, 96))
-    for c in range(3):                                      # each colour has its own diffraction scale
+    for c in range(3):                                      # each color has its own diffraction scale
         good = _misfit(v['frames'], v['target'][c], masks[c])
         assert good < 0.0012, c
         assert _misfit(v['frames'], wrong['target'][c], masks[c]) > 1.8 * good, c
@@ -250,7 +250,7 @@ def test_write_ser_round_trip_16bit(tmp_path):
     np.testing.assert_array_equal(ser.read_frames(path), v['frames'])
 
 
-def test_written_ser_demosaics_to_a_colour_image(tmp_path):
+def test_written_ser_demosaics_to_a_color_image(tmp_path):
     v = synthetic.make_video('bayer', n_frames=8, size=64, seed=3)
     path = str(tmp_path / 'v.ser')
     synthetic.write_ser(path, v)

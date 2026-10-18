@@ -178,33 +178,33 @@ def test_not_a_ser_file(tmp_path):
         ser.read_header(str(tmp_path / 'short.ser'))
 
 
-COLOURS = (200, 100, 50)    # R, G, B values of the constant-colour test scene
+colorS = (200, 100, 50)    # R, G, B values of the constant-color test scene
 
 
-def _constant_colour_mosaic(pattern, shape=(16, 18)):
+def _constant_color_mosaic(pattern, shape=(16, 18)):
     masks = cfa.channel_masks(pattern, shape)
-    return sum(masks[c] * COLOURS[c] for c in range(3)).astype(np.uint8)
+    return sum(masks[c] * colorS[c] for c in range(3)).astype(np.uint8)
 
 
 @pytest.mark.parametrize('pattern', PATTERNS)
 @pytest.mark.parametrize('method', ['bilinear', 'ea', 'vng'])
-def test_debayer_constant_colour_mosaic(pattern, method):
-    """A scene of one uniform colour must come out uniform, whatever the pattern: this fails if the
+def test_debayer_constant_color_mosaic(pattern, method):
+    """A scene of one uniform color must come out uniform, whatever the pattern: this fails if the
     pattern name is mapped to the wrong OpenCV code."""
-    mosaic = _constant_colour_mosaic(pattern)
+    mosaic = _constant_color_mosaic(pattern)
     rgb = ser.debayer(mosaic, pattern, method)
     assert rgb.shape == (16, 18, 3)
     interior = rgb[2:-2, 2:-2].astype(int)
     for c in range(3):
-        assert np.abs(interior[..., c] - COLOURS[c]).max() <= 1, (pattern, method, c)
+        assert np.abs(interior[..., c] - colorS[c]).max() <= 1, (pattern, method, c)
 
 
 @pytest.mark.parametrize('pattern', PATTERNS)
 def test_debayer_bilinear_everywhere_and_batch(pattern):
-    mosaic = _constant_colour_mosaic(pattern)
+    mosaic = _constant_color_mosaic(pattern)
     rgb = ser.debayer(np.stack([mosaic, mosaic]), pattern)
     assert rgb.shape == (2, 16, 18, 3)
-    assert (rgb == np.array(COLOURS, np.uint8)).all()          # edges included
+    assert (rgb == np.array(colorS, np.uint8)).all()          # edges included
 
 
 @pytest.mark.parametrize('pattern', PATTERNS)

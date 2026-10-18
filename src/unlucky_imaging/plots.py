@@ -3,13 +3,13 @@
 {stem}_comparison.png, 2 x 3 panels:
   top:    sharpest single frame | plain mean of the frames | MFBD target
   bottom: forward model of that frame | z-score residual (frame - model) / sigma | final chi^2/N per patch
-  The three top images and the model share one linear scale per colour channel (1 = that
-  channel's 99.9th percentile on the MFBD planet; per channel so the raw camera colour balance
+  The three top images and the model share one linear scale per color channel (1 = that
+  channel's 99.9th percentile on the MFBD planet; per channel so the raw camera color balance
   doesn't tint the display, the TIFF itself is not balanced). The PSFs conserve flux, so equal
   scales compare like with like.
-  Colour images are bilinearly demosaiced for display only, and the frame, mean and model get the
+  color images are bilinearly demosaiced for display only, and the frame, mean and model get the
   same channel shifts as the target, so the comparison isolates the deconvolution. The residual is
-  shown per raw pixel (all colours interleaved); grey = not deconvolved.
+  shown per raw pixel (all colors interleaved); grey = not deconvolved.
 {stem}_loss.png: raw chi^2/N after every object step against outer iteration, one line per patch
   and the median; and its fractional decrease per iteration (has the fit converged?).
 
@@ -109,7 +109,7 @@ def diagnostic_plots(out_dir, stem='mfbd', log=print):
         for a in ax[1, :2]:
             a.text(0.5, 0.5, 'not saved by this run\n(re-run deconvolve)', ha='center', va='center',
                    transform=a.transAxes)
-    # Shared colour bar for the linear-scale images
+    # Shared color bar for the linear-scale images
     sm = cm.ScalarMappable(norm=colors.Normalize(0, 1), cmap='gray')
     fig.colorbar(sm, ax=[ax[0, 0], ax[0, 1], ax[0, 2]], shrink=0.85,
                  label='linear, per channel (1 = 99.9th pct of planet)')

@@ -5,12 +5,12 @@ import torch
 from unlucky_imaging import cfa
 
 PATTERNS = ('RGGB', 'GRBG', 'GBRG', 'BGGR')
-COLOURS = (200.0, 100.0, 50.0)
+colorS = (200.0, 100.0, 50.0)
 
 
 def _constant_mosaic(pattern, shape=(12, 14)):
     masks = cfa.channel_masks(pattern, shape)
-    return sum(masks[c] * COLOURS[c] for c in range(3))
+    return sum(masks[c] * colorS[c] for c in range(3))
 
 
 @pytest.mark.parametrize('pattern', PATTERNS)
@@ -23,7 +23,7 @@ def test_masks_partition_the_sensor(pattern):
 
 
 @pytest.mark.parametrize('pattern', PATTERNS)
-def test_masks_have_the_named_colour_at_each_site(pattern):
+def test_masks_have_the_named_color_at_each_site(pattern):
     m = cfa.channel_masks(pattern, (6, 6))
     channel = {'R': 0, 'G': 1, 'B': 2}
     for i, (dy, dx) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
@@ -67,7 +67,7 @@ def test_pattern_at_even_offsets_keep_pattern(pattern):
 def test_green_superpixel_of_constant_scene(pattern):
     out = cfa.green_superpixel(_constant_mosaic(pattern), pattern)
     assert out.shape == (6, 7) and out.dtype == np.float32
-    np.testing.assert_allclose(out, COLOURS[1])
+    np.testing.assert_allclose(out, colorS[1])
 
 
 @pytest.mark.parametrize('pattern', PATTERNS)
@@ -83,7 +83,7 @@ def test_superpixel_rgb_of_constant_scene(pattern):
     out = cfa.superpixel_rgb(_constant_mosaic(pattern), pattern)
     assert out.shape == (6, 7, 3)
     for c in range(3):
-        np.testing.assert_allclose(out[..., c], COLOURS[c])
+        np.testing.assert_allclose(out[..., c], colorS[c])
     assert cfa.superpixel_rgb(np.stack([_constant_mosaic(pattern)] * 2), pattern).shape == (2, 6, 7, 3)
 
 
@@ -100,7 +100,7 @@ def test_bilinear_demosaic_constant_scene_is_constant_everywhere(pattern):
     out = cfa.bilinear_demosaic(_constant_mosaic(pattern), pattern)
     assert out.shape == (3, 12, 14) and torch.is_tensor(out)
     for c in range(3):
-        np.testing.assert_allclose(out[c].numpy(), COLOURS[c], rtol=1e-6)      # periodic edges: no border effects
+        np.testing.assert_allclose(out[c].numpy(), colorS[c], rtol=1e-6)      # periodic edges: no border effects
     batch = cfa.bilinear_demosaic(np.stack([_constant_mosaic(pattern)] * 2), pattern)
     assert batch.shape == (2, 3, 12, 14)
 

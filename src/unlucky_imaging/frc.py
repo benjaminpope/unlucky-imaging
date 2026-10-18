@@ -107,10 +107,10 @@ def _plot(path, freq, curves, cut, names, threshold):
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
 
-    colours = {'R': 'tab:red', 'G': 'tab:green', 'B': 'tab:blue', 'mono': 'k'}
+    colors = {'R': 'tab:red', 'G': 'tab:green', 'B': 'tab:blue', 'mono': 'k'}
     fig, ax = plt.subplots(figsize=(7, 4.5), constrained_layout=True)
     for c, nm in enumerate(names):
-        col = colours.get(nm, None)
+        col = colors.get(nm, None)
         ax.plot(freq, curves[nm][0], color=col, lw=1.5, label=f'{nm}: even vs odd halves')
         ax.plot(freq, curves[nm][1], color=col, lw=1, ls='--', label=f'{nm}: expected, all frames')
         ax.axvline(cut[c], color=col, lw=0.8, ls=':')

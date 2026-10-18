@@ -1,6 +1,6 @@
-"""Colour filter array (Bayer pattern) helpers.
+"""color filter array (Bayer pattern) helpers.
 
-A colour CMOS sensor puts a red, green or blue filter over each pixel in a repeating 2x2 cell.
+A color CMOS sensor puts a red, green or blue filter over each pixel in a repeating 2x2 cell.
 The pattern is named by the filters at pixels (0,0), (0,1), (1,0), (1,1) of that cell, e.g.
 'RGGB'. Red and blue are each sampled on one pixel in four, green on two in four.
 
@@ -35,20 +35,20 @@ def channel_masks(pattern, shape):
     check_pattern(pattern)
     h, w = shape
     masks = np.zeros((3, h, w), np.float32)
-    for (dy, dx), colour in zip(_SITES, pattern):
-        masks[_CHANNEL[colour], dy::2, dx::2] = 1.0
+    for (dy, dx), color in zip(_SITES, pattern):
+        masks[_CHANNEL[color], dy::2, dx::2] = 1.0
     return masks
 
 
-def _site(pattern, colour, which=0):
-    return [s for s, c in zip(_SITES, pattern) if c == colour][which]
+def _site(pattern, color, which=0):
+    return [s for s, c in zip(_SITES, pattern) if c == color][which]
 
 
 def green_superpixel(frames, pattern):
     """Half-resolution green image: the mean of the two green pixels of every 2x2 cell.
 
     Input (..., H, W) with H, W even; output (..., H/2, W/2) float32. Used for frame scoring and
-    registration, where an image with no colour structure is wanted.
+    registration, where an image with no color structure is wanted.
     """
     f = np.asarray(frames, dtype=np.float32)
     (y1, x1), (y2, x2) = _site(pattern, 'G', 0), _site(pattern, 'G', 1)
@@ -74,7 +74,7 @@ def bilinear_demosaic(mosaic, pattern):
     """Float bilinear demosaic, (..., H, W) -> (..., 3, H, W) torch tensor, periodic edges.
 
     Only used for quick looks, frame registration and the plain-mean fallback image; the
-    deconvolution itself never interpolates missing colour pixels.
+    deconvolution itself never interpolates missing color pixels.
     """
     t = torch.as_tensor(np.asarray(mosaic) if not torch.is_tensor(mosaic) else mosaic, dtype=torch.float32)
     masks = torch.as_tensor(channel_masks(pattern, t.shape[-2:]), device=t.device)

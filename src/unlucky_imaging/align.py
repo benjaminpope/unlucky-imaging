@@ -1,14 +1,14 @@
-"""Rigid sub-pixel alignment of the output colour channels (atmospheric dispersion).
+"""Rigid sub-pixel alignment of the output color channels (atmospheric dispersion).
 
 Atmospheric dispersion displaces the red and blue images of the planet relative to green by a
-fixed amount over a capture. Inside the deconvolution each colour has its own object, so a constant
-colour shift is simply absorbed by the objects and does not degrade the fit; only the output
+fixed amount over a capture. Inside the deconvolution each color has its own object, so a constant
+color shift is simply absorbed by the objects and does not degrade the fit; only the output
 channels are misregistered. They are realigned here, after deconvolution:
 
 1. Each channel's offset from the reference channel is found by FFT cross-correlation (integer
    peak, mean-subtracted images) and refined by Gauss-Newton least squares,
    ref ~ a * shift(img, d) + b, inside a mask around the planet. The gain a and offset b absorb
-   the brightness difference between colours.
+   the brightness difference between colors.
 2. The channel is moved by -d with a Fourier shift (exact for band-limited images), after edge
    padding so nothing wraps around.
 

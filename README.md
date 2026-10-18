@@ -2,35 +2,36 @@
 
 `unlucky-imaging` restores planetary images from amateur video captures by **multi-frame blind
 deconvolution** (MFBD), as an alternative to the usual lucky-imaging route of selecting the sharpest
-frames, stacking them and sharpening the stack with wavelets.
+frames, stacking them and sharpening the stack with wavelets. 
 
-Lucky imaging throws most of the information away: it averages the best frames, whose blur is still
+Lucky imaging throws most of the information away: it aligns and averages the best frames, whose blur is still
 different in every frame, and then applies a generic sharpening filter. MFBD instead fits a physical
 model to every kept frame: an unknown planet image seen through a telescope whose wavefront is
 distorted differently by the atmosphere in each frame. It solves for the planet and for every
 frame's wavefront together, then shows the planet as a perfect telescope of the same aperture
-would see it. The data are never resampled, never demosaiced and never sharpened by hand.
+would see it. The data are not resampled, demosaiced or sharpened by hand. In other words, the planet's image is learned through different samples of the atmospheric blur in each frame. 
 
 It works with both kinds of planetary camera:
 
-* **colour (one-shot colour, Bayer) cameras:** the raw, undebayered sensor data are modelled
-  directly. Each pixel sees only its own colour filter, and the three colours share one
+* **color (one-shot color, Bayer) cameras:** the raw, undebayered sensor data are modelled
+  directly. Each pixel sees only its own color filter, and the three colors share one
   atmospheric wavefront.
 * **monochrome cameras:** the same solver with a single channel.
 
 Input is a raw `.ser` video straight from the capture software. Output is a linear 32-bit TIFF
-ready for your usual post-processing (colour balance, LRGB, curves).
+ready for your usual post-processing (color balance, LRGB, curves).
+
+`unlucky-imaging` is based on the methodology of `torchmfbd` (see [Credits](#credits))
 
 ---
 
 ## Installation
 
 You need Python ≥ 3.10. The package depends only on NumPy, SciPy, PyTorch, OpenCV, tifffile and
-Matplotlib. It does **not** need `torchmfbd` or any other deconvolution library: the solver is
-self-contained (see [Credits](#credits)).
+Matplotlib.
 
 ```bash
-git clone https://github.com/<user>/unlucky-imaging.git
+git clone https://github.com/shashankdholakia/unlucky-imaging.git
 cd unlucky-imaging
 python -m venv .venv && source .venv/bin/activate      # or: conda create -n unlucky python=3.12
 pip install -e .                                        # add ".[dev]" for the test suite
@@ -54,7 +55,7 @@ pytest
 
 ## Quick start: raw `.ser` capture to restored image
 
-Example: a raw colour capture of Saturn from a 235 mm Schmidt–Cassegrain (85 mm central
+Example: a raw color capture of Saturn from a 235 mm Schmidt–Cassegrain (85 mm central
 obstruction) at 0.1665 arcsec per pixel. The path is made up; use your own.
 
 ```bash
@@ -97,9 +98,9 @@ the first 2000 frames and the deconvolution uses 200.
 
 ### What the capture must look like
 
-* **Raw data.** For colour cameras, save the undebayered sensor data (SER "Bayer" colour ID).
+* **Raw data.** For color cameras, save the undebayered sensor data (SER "Bayer" color ID).
   Don't debayer in the capture software, and don't pre-process with PIPP or AutoStakkert: the
-  pipeline needs the original pixel values and colour-filter positions. An RGB `.ser` is rejected.
+  pipeline needs the original pixel values and color-filter positions. An RGB `.ser` is rejected.
 * **Linear response.** Use a neutral gamma (gamma 50 on ZWO/Player One cameras, or "off"). The
   noise model and the deconvolution assume pixel values proportional to light. Any camera gain
   setting is fine: the noise calibration measures it.
@@ -114,8 +115,8 @@ All files go to the work directory (`-o`).
 
 | file | contents |
 |---|---|
-| `mfbd_target.tif` | the restored image, linear float32 (RGB for colour cameras, channels aligned to green), scaled so the brightest 0.1 % of the planet is ≈ 1 |
-| `mfbd_comparison.png` | sharpest single frame, plain mean and restored image on a common linear scale (one per colour, for display only); below them the model of that frame, its z-score residual (data − model)/σ, and the final χ²/N of every patch |
+| `mfbd_target.tif` | the restored image, linear float32 (RGB for color cameras, channels aligned to green), scaled so the brightest 0.1 % of the planet is ≈ 1 |
+| `mfbd_comparison.png` | sharpest single frame, plain mean and restored image on a common linear scale (one per color, for display only); below them the model of that frame, its z-score residual (data − model)/σ, and the final χ²/N of every patch |
 | `mfbd_loss.png` | χ²/N of every patch after every outer iteration, and its fractional decrease per iteration (has the fit converged?) |
 | `mfbd.npz` | unscaled restored image (`target`), the restored object before the ideal-telescope filter (`object`), the plain average of the frames (`mean`), the coverage map, frame list, channel shifts, χ²/N history per patch, the sharpest frame with its model and noise σ |
 | `mfbd_patches.csv` | per patch: χ²/N before and after fitting, rms wavefront, rms shift, run time |
@@ -134,23 +135,23 @@ All files go to the work directory (`-o`).
 
 1. **Scoring.** Every frame is scored for sharpness: the variance of the Laplacian (a measure of
    fine-detail contrast) inside a box that follows the planet. Scoring uses a half-resolution
-   image with no colour structure: the mean of the two green pixels of each 2×2 Bayer cell for
-   colour cameras, or a 2×2 average for monochrome. Scores are cached, so re-running `prep` with a
+   image with no color structure: the mean of the two green pixels of each 2×2 Bayer cell for
+   color cameras, or a 2×2 average for monochrome. Scores are cached, so re-running `prep` with a
    different `--keep` is fast.
 2. **Selection.** The `--keep` sharpest frames are kept (default 1000).
 3. **Registration.** Each kept frame's offset from a reference is measured to a fraction of a
    pixel. The reference is built from the best frames. A coarse FFT cross-correlation is refined
    with OpenCV's ECC (enhanced correlation coefficient) alignment.
 4. **Integer alignment only.** Frames are shifted by whole pixels by cutting a fixed box out of
-   each frame; nothing is interpolated. For colour cameras the shifts are rounded to *even*
-   numbers, so every frame keeps the same colour at the same pixel. The remaining sub-pixel
-   offsets (up to 1 px, or 2 px for colour) are recorded and are fitted later by the deconvolution. Frames
+   each frame; nothing is interpolated. For color cameras the shifts are rounded to *even*
+   numbers, so every frame keeps the same color at the same pixel. The remaining sub-pixel
+   offsets (up to 1 px, or 2 px for color) are recorded and are fitted later by the deconvolution. Frames
    in which the planet would run off the sensor are dropped. If the crop box would leave any of
    the remaining frames, it is shrunk to the area common to all of them.
 5. **Noise calibration.** The variance of each pixel is modelled as
    `gain × (signal − sky) + read variance` (a photon-transfer curve). Gain is in DN (digital
    numbers) per photo-electron, and read variance in DN². Both are measured from the frames
-   themselves, separately for each colour. The read variance is never allowed below the rounding
+   themselves, separately for each color. The read variance is never allowed below the rounding
    noise of the digitisation (step²/12). The sky level is measured from pixels far from the
    planet and subtracted.
 
@@ -159,29 +160,29 @@ All files go to the work directory (`-o`).
 Seeing distorts different parts of the planet differently. The image is therefore cut into
 overlapping square **patches**: 64 px by default, centres every 32 px, which is 10.7″ at
 0.1665″/px. Each patch is assumed small enough that one blur (point-spread function, PSF) per frame
-describes all of it. For colour cameras every patch starts on an even pixel, so all patches have
+describes all of it. For color cameras every patch starts on an even pixel, so all patches have
 the same Bayer layout. Patches that contain no planet (fainter than 10 % of the brightest patch)
 are left as the plain average.
 
 ### 3. The model fitted in each patch
 
-For frame *k* and colour channel *c*:
+For frame *k* and color channel *c*:
 
 ```
 frame_k(x) = Σ_c  M_c(x) · [ object_c ⊛ PSF_k,c ⊛ shift(d_k) ](x)  +  noise
 ```
 
-* `object_c` is the unknown planet image in channel *c*: R, G, B for colour, one channel for mono.
-* `M_c` is 1 on the pixels that see channel *c* and 0 elsewhere. It is the Bayer mask for colour
-  cameras and all ones for monochrome. Missing colour pixels are never interpolated. The seeing
-  jitter dithers the frames, so the many frames together sample every colour at every pixel
+* `object_c` is the unknown planet image in channel *c*: R, G, B for color, one channel for mono.
+* `M_c` is 1 on the pixels that see channel *c* and 0 elsewhere. It is the Bayer mask for color
+  cameras and all ones for monochrome. Missing color pixels are never interpolated. The seeing
+  jitter dithers the frames, so the many frames together sample every color at every pixel
   position, a "Bayer drizzle" inside the fit.
 * `PSF_k,c` is computed from optics, not fitted pixel by pixel. The telescope pupil is an annulus
   (aperture minus central obstruction) carrying frame *k*'s wavefront error. The wavefront is a sum
   of **Zernike polynomials**, the standard set of optical aberrations: Noll indices 4–15 by default
   (defocus, astigmatism, coma, trefoil, spherical aberration and the next order up). The PSF is the
   squared modulus of the pupil field's Fourier transform. The wavefront is a physical path
-  difference, so the three colours share it, with phase ∝ 1/wavelength. This coupling lets the well
+  difference, so the three colors share it, with phase ∝ 1/wavelength. This coupling lets the well
   sampled green channel help constrain red and blue.
 * `d_k` is a per-frame sub-pixel image shift (the residual from the integer alignment, plus
   seeing-induced image motion). It replaces the Zernike tip/tilt terms. The average shift over all
@@ -211,7 +212,7 @@ The fit alternates between two steps, 14 times by default (`--outer`):
   with −a.
 * The first 3 outer iterations fit only the shifts. Registration comes first; otherwise the blurry
   starting object lets the wavefronts absorb image motion and the fit stalls.
-* The object starts from the plain average of the frames (missing colour pixels filled in), not
+* The object starts from the plain average of the frames (missing color pixels filled in), not
   from zero. The object in the zero-weight border is barely constrained by the data, so it stays
   close to where it started. Started at zero, the flux that seeing blurs into the patch from
   outside had to be explained by a bright rim along the edge of the fitted region, and these rims
@@ -233,8 +234,8 @@ optics, no central obstruction and no atmosphere. Your telescope's real obstruct
 mid-frequency contrast, and the output restores it. `--target-aperture` shows the result through a
 different ideal aperture; a larger one gives a crisper look but adds no information.
 
-**Colour channels.** Atmospheric dispersion displaces the red and blue images of the planet
-relative to green. Each colour has its own object in the fit, so a fixed colour shift costs
+**color channels.** Atmospheric dispersion displaces the red and blue images of the planet
+relative to green. Each color has its own object in the fit, so a fixed color shift costs
 nothing there, but the output channels are misregistered. After deconvolution the red and blue
 channels are therefore moved onto green by a rigid sub-pixel shift. It is measured by
 cross-correlation refined by least squares around the planet, and applied as a Fourier shift.
@@ -251,7 +252,7 @@ independent noise. Their **Fourier ring correlation** (FRC) measures, at each sp
 (scale), how well the two agree: near 1 for real detail, near 0 where noise dominates. The
 frequency where the FRC drops below 1/7 is a common, conventional estimate of the finest detail
 reliably restored. The full data set has twice the frames of each half, so its expected FRC,
-2·FRC/(1+FRC), is also reported. `frc.png` plots the curves against frequency, with each colour's
+2·FRC/(1+FRC), is also reported. `frc.png` plots the curves against frequency, with each color's
 diffraction cutoff marked.
 
 ---
@@ -260,16 +261,16 @@ diffraction cutoff marked.
 
 | choice | why |
 |---|---|
-| **Raw, linear, never-resampled data** | Interpolation (demosaicing, sub-pixel registration, de-rotation) correlates the noise between pixels and smooths detail before the fit sees it. Integer (even, for colour) shifts preserve every original pixel value and its colour. |
-| **No demosaicing; Bayer masks in the model** | At typical planetary image scales, red and blue are sampled on every second row and column only, coarser than the optics resolve. Demosaicing then invents detail and leaves axis-aligned artefacts that deconvolution amplifies. The model compares each pixel only with its own colour. |
-| **One wavefront shared by all colours** | The atmosphere's path-length error is (nearly) the same for all visible wavelengths. Sharing it gives the poorly sampled red and blue channels the green channel's wavefront information. |
-| **Effective wavelengths 650 / 530 / 460 nm** for R / G / B | Typical centroids of the red, green and blue filter responses of CMOS sensors. Each colour is modelled at one wavelength (the spread of wavelengths within a filter is neglected). Override with `--wavelengths` if you know your camera's response. For mono, give your filter's centre wavelength (default 550 nm). |
+| **Raw, linear, never-resampled data** | Interpolation (demosaicing, sub-pixel registration, de-rotation) correlates the noise between pixels and smooths detail before the fit sees it. Integer (even, for color) shifts preserve every original pixel value and its color. |
+| **No demosaicing; Bayer masks in the model** | At typical planetary image scales, red and blue are sampled on every second row and column only, coarser than the optics resolve. Demosaicing then invents detail and leaves axis-aligned artifacts that deconvolution amplifies. The model compares each pixel only with its own color. |
+| **One wavefront shared by all colors** | The atmosphere's path-length error is (nearly) the same for all visible wavelengths. Sharing it gives the poorly sampled red and blue channels the green channel's wavefront information. |
+| **Effective wavelengths 650 / 530 / 460 nm** for R / G / B | Typical centroids of the red, green and blue filter responses of CMOS sensors. Each color is modelled at one wavelength (the spread of wavelengths within a filter is neglected). Override with `--wavelengths` if you know your camera's response. For mono, give your filter's centre wavelength (default 550 nm). |
 | **Zernike modes 4–15** (`--jmax 15`) | An amateur aperture spans only a few Fried lengths (the seeing coherence scale), so low-order aberrations dominate. More modes fit noise and slow the fit. |
 | **Explicit per-frame shifts instead of tip/tilt; zero mean** | A shift common to all frames can't be told apart from a shift of the planet. Pinning the mean keeps patches aligned to each other, which avoids seams and warps. |
 | **64 px patches, 32 px spacing, 8 px border** | Big enough to constrain the wavefront fit, small enough for seeing to be roughly uniform within. Overlap gives smooth blending. Smaller patches follow varying seeing better but give a noisier wavefront fit. |
 | **Noise from photon transfer, per channel** | Weights each pixel correctly (bright planet pixels are noisier than the dark limb), and makes χ²/N an absolute goodness-of-fit measure. |
 | **Output through an ideal unobstructed telescope** | A standard, physically meaningful presentation with no ad-hoc sharpening filter. It is linear: brightness ratios between features are preserved. |
-| **No colour balance, LRGB or sharpening in the pipeline** | Those are matters of taste, done better in your usual post-processing tools. The output TIFF is linear. |
+| **No color balance, LRGB or sharpening in the pipeline** | Those are matters of taste, done better in your usual post-processing tools. The output TIFF is linear. |
 | **Sky patches left undeconvolved** | No signal to fit; this saves time. |
 
 ## Choosing parameters
@@ -280,11 +281,11 @@ diffraction cutoff marked.
 | `--frames` | all kept | deconvolve only the N sharpest prepared frames |
 | `--outer` | 14 | outer (wavefront + object) iterations, see [the fitting algorithm](#4-the-fitting-algorithm). 8 is noticeably less sharp. Check in `mfbd_loss.png` that χ²/N has stopped falling. |
 | `--jmax` | 15 | must complete a Zernike order: 10, 15, 21, 28 |
-| `--patch`, `--stride` | 64, 32 | keep stride ≈ patch / 2. Must be even for colour cameras. |
+| `--patch`, `--stride` | 64, 32 | keep stride ≈ patch / 2. Must be even for color cameras. |
 | `--mu` | 1e-3 | larger = smoother, less noise near the resolution limit |
 | `--wavelengths` | 650,530,460 / 550 | see above |
 | `--target-aperture` | your aperture | see "The output image" |
-| `--no-align-channels` | off | keep the colour channels as fitted (no dispersion correction) |
+| `--no-align-channels` | off | keep the color channels as fitted (no dispersion correction) |
 | `--device` | auto | `cuda`, `mps` or `cpu` |
 
 **Pixel scale and sampling.** For each wavelength the program prints the diffraction cutoff D/λ in
@@ -300,7 +301,7 @@ the default 64 px patches and 14 outer iterations:
 
 | capture | frames prepared | prep | frames deconvolved | planet patches | deconvolution |
 |---|---|---|---|---|---|
-| Saturn, colour, 1016×912, 20 000 frames | 1000 | 30 s | 100 | 32 | 9 min (≈ 16 s per patch) |
+| Saturn, color, 1016×912, 20 000 frames | 1000 | 30 s | 100 | 32 | 9 min (≈ 16 s per patch) |
 | Mars, mono, 300×300, 11 763 frames | 200 | 4 s | 200 | 6 | 1 min |
 
 Deconvolving 1000 Saturn frames takes about 1.5 hours on the same machine. A recent NVIDIA GPU is
@@ -313,8 +314,8 @@ partial result while it runs. For a first look, use `--frames 200`.
   fit can stall in a local minimum. The restored image is then still better than the average, but
   well short of what perfect knowledge of the wavefronts would give. Prefer frame counts and
   `--keep` values that exclude the worst frames.
-* **Polychromatic blur** within each colour filter is not modelled. **Atmospheric dispersion**
-  between the colour channels is removed from the output by a rigid shift, but the dispersion
+* **Polychromatic blur** within each color filter is not modelled. **Atmospheric dispersion**
+  between the color channels is removed from the output by a rigid shift, but the dispersion
   smear *within* each filter's band remains. Use an atmospheric dispersion corrector (ADC) for
   low planets.
 * **Anisoplanatism within a patch.** One blur per frame is assumed for each 64 px patch. On real
@@ -332,8 +333,8 @@ partial result while it runs. For a first look, use `--frames 200`.
 ## Other commands
 
 **Centre and crop a video for other software.** This writes every frame with the planet
-centred, moving the crop box by whole pixels only (even for colour), without resampling. It
-replaces PIPP's centre-and-crop step. Colour data are debayered with OpenCV's edge-aware
+centred, moving the crop box by whole pixels only (even for color), without resampling. It
+replaces PIPP's centre-and-crop step. color data are debayered with OpenCV's edge-aware
 interpolation (`--demosaic ea`, or `vng`, `bilinear`), or kept raw with `--demosaic raw`.
 
 ```bash
@@ -370,13 +371,13 @@ The patch solver itself (`unlucky_imaging.solver.PatchMFBD`) can be used on any 
 | term | meaning |
 |---|---|
 | **Adam** | a widely used gradient-descent optimiser that adapts its step size per parameter |
-| **Apodization** | smoothly tapering an image to zero at its edges before a Fourier transform, to avoid artefacts from the edges |
-| **Bayer pattern, CFA** | the colour filter array of a colour sensor: a repeating 2×2 cell of red, green, green and blue filters. **RGGB**, GRBG, GBRG, BGGR name the colours at the cell's pixels (0,0), (0,1), (1,0), (1,1). |
+| **Apodization** | smoothly tapering an image to zero at its edges before a Fourier transform, to avoid artifacts from the edges |
+| **Bayer pattern, CFA** | the color filter array of a color sensor: a repeating 2×2 cell of red, green, green and blue filters. **RGGB**, GRBG, GBRG, BGGR name the colors at the cell's pixels (0,0), (0,1), (1,0), (1,1). |
 | **χ² (chi-squared), χ²/N** | sum of squared (data − model) differences, each divided by that pixel's noise variance. Divided by the number of data points N it is ≈ 1 for a model that fits to the noise level; values well above 1 mean the model misses structure. |
 | **Conjugate gradients (CG)** | an iterative solver for large symmetric linear systems. A *preconditioner* (here, an approximate inverse in Fourier space) makes it converge in a few tens of iterations. |
 | **Cycles per pixel** | unit of spatial frequency: 0.5 cycles/px is the finest pattern a pixel grid can represent, alternating bright and dark pixels (the **Nyquist** frequency) |
 | **D/λ, diffraction cutoff** | the highest spatial frequency a telescope of aperture D transmits at wavelength λ. Converted to cycles/px using the pixel scale. |
-| **Demosaicing, debayering** | interpolating the two missing colours at every pixel of a Bayer sensor |
+| **Demosaicing, debayering** | interpolating the two missing colors at every pixel of a Bayer sensor |
 | **DN, ADU** | digital number (analogue-to-digital unit): the raw pixel value written by the camera |
 | **ECC** | enhanced correlation coefficient: an OpenCV image-alignment method that is robust to brightness changes |
 | **FFT** | fast Fourier transform |
@@ -403,9 +404,11 @@ The patch solver itself (`unlucky_imaging.solver.PatchMFBD`) can be used on any 
 
 The approach follows the multi-object multi-frame blind deconvolution method developed for solar
 telescopes: van Noort, Rouppe van der Voort & Löfdahl (2005, *Solar Physics* 228, 191), and Löfdahl
-(2002, *Proc. SPIE* 4792, 146). It was developed alongside experiments with
-[torchmfbd](https://github.com/aasensio/torchmfbd) (A. Asensio Ramos), which this package does not
-depend on.
+(2002, *Proc. SPIE* 4792, 146). It was developed from experiments with
+[torchmfbd](https://github.com/aasensio/torchmfbd) [(A. Asensio Ramos 2025)](https://arxiv.org/abs/2505.10639). We originally used `torchmfbd' directly as a dependency but found that taking into account the Bayer matrix fully in the forward model was more suited to a standalone package. Nevertheless, our method and approach is strongly based on their work and we thank them for their efforts in developing such a fully featured package.  
+  
+Credit for the name `unlucky-imaging` goes to [Aditya Sengupta](https://aditya-sengupta.github.io/)
+
 
 ## License
 

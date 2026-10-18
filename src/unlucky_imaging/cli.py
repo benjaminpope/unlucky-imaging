@@ -57,7 +57,7 @@ def _add_telescope_args(p):
 def _add_deconv_args(p):
     g = p.add_argument_group('deconvolution')
     g.add_argument('--wavelengths', type=_floats,
-                   help='effective wavelength(s) in nm, comma separated: R,G,B for a colour camera '
+                   help='effective wavelength(s) in nm, comma separated: R,G,B for a color camera '
                         '(default 650,530,460), one value for monochrome (default 550)')
     g.add_argument('--frames', type=int, help='use the N sharpest prepared frames (default: all)')
     g.add_argument('--outer', type=int, default=14, help='outer (object/wavefront) iterations (default 14)')
@@ -71,7 +71,7 @@ def _add_deconv_args(p):
     g.add_argument('--threshold', type=float, default=0.1,
                    help='patches fainter than this fraction of the brightest are left undeconvolved (default 0.1)')
     g.add_argument('--no-align-channels', dest='align', action='store_false',
-                   help='colour cameras: keep the restored channels as fitted (default: align R and B to G '
+                   help='color cameras: keep the restored channels as fitted (default: align R and B to G '
                         'with a rigid sub-pixel shift, removing atmospheric dispersion)')
     g.add_argument('--device', help='torch device (cuda, mps, cpu); default: the fastest available')
     g.add_argument('--tag', default='', help='suffix for the output file names')
@@ -172,11 +172,11 @@ def cmd_synthetic(args):
 def build_parser():
     ap = argparse.ArgumentParser(prog='unlucky-imaging',
                                  description='Multi-frame blind deconvolution of planetary videos from amateur '
-                                             'monochrome and colour (Bayer) cameras. See README.md.')
+                                             'monochrome and color (Bayer) cameras. See README.md.')
     sub = ap.add_subparsers(dest='command', required=True, metavar='command')
 
     p = sub.add_parser('prep', help='select, align and crop frames; calibrate the noise')
-    p.add_argument('capture', help='raw SER video (monochrome or undebayered colour)')
+    p.add_argument('capture', help='raw SER video (monochrome or undebayered color)')
     p.add_argument('-o', '--workdir', required=True, help='output directory')
     _add_prep_args(p)
     p.set_defaults(func=cmd_prep)
@@ -190,7 +190,7 @@ def build_parser():
     p.set_defaults(func=cmd_deconvolve)
 
     p = sub.add_parser('run', help='prep + deconvolve in one go')
-    p.add_argument('capture', help='raw SER video (monochrome or undebayered colour)')
+    p.add_argument('capture', help='raw SER video (monochrome or undebayered color)')
     p.add_argument('-o', '--workdir', required=True, help='output directory')
     p.add_argument('--frc', action='store_true',
                    help='also deconvolve the even and odd frames separately and run the FRC check (about 2x the time)')
@@ -216,7 +216,7 @@ def build_parser():
     p.add_argument('output', help='output SER path')
     p.add_argument('--size', help='crop size HxW in px, e.g. 400x400 (default: fitted to the planet)')
     p.add_argument('--demosaic', choices=['ea', 'vng', 'bilinear', 'raw'], default='ea',
-                   help='colour cameras: OpenCV demosaicing method, or raw to keep the Bayer mosaic (default ea)')
+                   help='color cameras: OpenCV demosaicing method, or raw to keep the Bayer mosaic (default ea)')
     p.add_argument('--start', type=int, default=0, help='first frame (default 0)')
     p.add_argument('--count', type=int, help='number of frames (default: all)')
     p.add_argument('--byte-order', choices=['auto', 'header', 'little', 'big'], default='auto')

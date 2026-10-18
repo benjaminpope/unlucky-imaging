@@ -7,16 +7,16 @@ one point-spread function (PSF) per frame describes the whole patch) is modelled
 
     frame_k(x) = sum_c  M_c(x) * [ o_c  *  psf_{k,c}  *  delta(x - d_k) ](x)  +  noise
 
-* o_c is the unknown object (the planet) in colour channel c: one channel for a monochrome camera,
-  three (R, G, B) for a colour camera.
-* M_c is the observation mask of channel c: all ones for a monochrome camera; for a colour camera
-  the Bayer mask, 1 on the pixels that carry that colour filter and 0 elsewhere. Missing colour
+* o_c is the unknown object (the planet) in color channel c: one channel for a monochrome camera,
+  three (R, G, B) for a color camera.
+* M_c is the observation mask of channel c: all ones for a monochrome camera; for a color camera
+  the Bayer mask, 1 on the pixels that carry that color filter and 0 elsewhere. Missing color
   pixels are therefore never interpolated (no demosaicing); seeing jitter dithers the frames, so
-  together they sample every colour at every pixel phase.
+  together they sample every color at every pixel phase.
 * psf_{k,c} is computed from a model of the telescope pupil: an annulus (aperture with central
   obstruction) carrying the wavefront phase of frame k, a sum of Zernike polynomials (Noll index
   j = 4 .. j_max: defocus, astigmatism, coma, ...). The wavefront is a physical optical path
-  difference shared by all colours, so its phase in radians scales as lambda_ref / lambda_c.
+  difference shared by all colors, so its phase in radians scales as lambda_ref / lambda_c.
   The PSF pixel equals the camera pixel at each wavelength, i.e. the pupil radius on the FFT grid
   is set by the diffraction cutoff D/lambda in cycles per pixel.
 * d_k is a per-frame sub-pixel image shift (dy, dx), fitted explicitly instead of the Zernike
@@ -49,7 +49,7 @@ Alternating minimisation:
   coefficients resolves the sign ambiguity of even Zernike modes.
 * The first few outer iterations fit shifts only: registration first, otherwise the blurry initial
   object lets the wavefronts absorb image motion and the joint problem stalls.
-* The object starts from the mean of the frames (missing colour pixels filled), not from zero.
+* The object starts from the mean of the frames (missing color pixels filled), not from zero.
   The free border pixels are barely constrained, so CG leaves them near their start; at zero they
   force a bright rim on the patch interior's edge, which shows up as seams between patches.
 
@@ -112,12 +112,12 @@ def estimate_shifts(frames, ref):
 
 
 class PatchMFBD:
-    """Joint MFBD of one square patch, for monochrome or raw colour (Bayer) frames.
+    """Joint MFBD of one square patch, for monochrome or raw color (Bayer) frames.
 
-    frames:      (K, N, N) float array or tensor in DN, sky/bias already subtracted. For a colour
+    frames:      (K, N, N) float array or tensor in DN, sky/bias already subtracted. For a color
                  camera this is the raw mosaic; every pixel belongs to exactly one channel mask.
     masks:       (C, N, N) observation masks: np.ones((1, N, N)) for monochrome, the Bayer masks
-                 (cfa.channel_masks) for colour.
+                 (cfa.channel_masks) for color.
     telescope:   optics.Telescope (aperture, central obstruction, pixel scale).
     wavelengths_nm: effective wavelength of each channel (length C).
     gain, read_variance: photon-transfer noise parameters, scalars or one value per channel.

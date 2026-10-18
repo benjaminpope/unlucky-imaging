@@ -7,7 +7,7 @@ frame can be read without scanning the file.
 
 Pixel layouts handled:
   * mono (ColorID 0): one value per pixel, returned as (n, height, width);
-  * raw Bayer (ColorID 8-11): one value per pixel, the colour filter pattern given by the ColorID,
+  * raw Bayer (ColorID 8-11): one value per pixel, the color filter pattern given by the ColorID,
     returned undemosaiced as (n, height, width);
   * RGB / BGR (ColorID 100 / 101): three values per pixel, returned as (n, height, width, 3) in
     RGB order.
@@ -54,7 +54,7 @@ class SerHeader:
 
     @property
     def bayer_pattern(self):
-        """Colour filter at pixels (0,0), (0,1), (1,0), (1,1), e.g. 'RGGB'; None if not Bayer."""
+        """color filter at pixels (0,0), (0,1), (1,0), (1,1), e.g. 'RGGB'; None if not Bayer."""
         return BAYER_PATTERNS.get(self.color_id)
 
     @property

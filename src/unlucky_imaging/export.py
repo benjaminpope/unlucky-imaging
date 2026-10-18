@@ -6,8 +6,8 @@ out and written to a new SER file. Stacking programs such as AutoStakkert then n
 with a planet that drifts across a large frame.
 
 The box only ever moves by whole pixels (slicing, no resampling), and by an even number of pixels for
-a Bayer camera so that the colour filter pattern of every pixel is the same in every frame. The
-colour data can be written as the original raw mosaic (``demosaic='raw'``, best for stacking programs
+a Bayer camera so that the color filter pattern of every pixel is the same in every frame. The
+color data can be written as the original raw mosaic (``demosaic='raw'``, best for stacking programs
 that debayer themselves) or demosaiced to RGB. A monochrome camera always writes a monochrome file.
 """
 import time
@@ -110,19 +110,19 @@ def crop_frame(frame, y0, x0, H, W, pattern, method):
 
 
 def write_preview(path, shots, pattern, title):
-    """Quick look at a few output frames: a colour composite (colour output) above signal panels with
-    colour bars. `shots` is a list of (label, frame) with a mono or raw mosaic frame (H, W), or an
+    """Quick look at a few output frames: a color composite (color output) above signal panels with
+    color bars. `shots` is a list of (label, frame) with a mono or raw mosaic frame (H, W), or an
     RGB frame (H, W, 3)."""
     from matplotlib.figure import Figure
-    colour = shots[0][1].ndim == 3 or pattern is not None
-    rows = 2 if colour else 1
+    color = shots[0][1].ndim == 3 or pattern is not None
+    rows = 2 if color else 1
     fig = Figure(figsize=(4.6 * len(shots), 4.3 * rows))
     axes = np.atleast_2d(fig.subplots(rows, len(shots), squeeze=False))
     for k, (label, frame) in enumerate(shots):
-        if colour:
+        if color:
             rgb = frame if frame.ndim == 3 else cfa.bilinear_demosaic(frame.astype(np.float32), pattern).numpy().transpose(1, 2, 0)
             axes[0, k].imshow(display_rgb(rgb.astype(np.float32)))
-            axes[0, k].set_title(label + ' (colour composite)', fontsize=9)
+            axes[0, k].set_title(label + ' (color composite)', fontsize=9)
         signal = frame[..., 1] if frame.ndim == 3 else frame            # green of RGB, else the mosaic / mono
         im = axes[-1, k].imshow(signal, cmap='gray', vmin=0, vmax=np.percentile(signal, 99.9))
         axes[-1, k].set_title(label + (' (G channel)' if frame.ndim == 3 else ''), fontsize=9)

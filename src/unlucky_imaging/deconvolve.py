@@ -5,7 +5,7 @@ aligned by integer shifts only and never resampled) and `prep.json` (camera type
 sky level and noise calibration).
 
 Tiling: square patches of `patch` px on a grid with step `stride` px (stride < patch, so patches
-overlap). For a colour camera every patch origin is even, so all patches share the same Bayer
+overlap). For a color camera every patch origin is even, so all patches share the same Bayer
 pattern. Patches whose mean signal is below `signal_threshold` (on a 0-1 scale between the
 faintest and brightest patch) are sky and are not deconvolved.
 
@@ -15,14 +15,14 @@ meet inactive ones, the result fades into the plain mean of the frames with a co
 alpha = (sum of active-patch weights) / (sum of all patch weights), which avoids steps at the edge
 of the deconvolved region.
 
-Channel alignment: for a colour camera the restored channels are moved onto green by a rigid
+Channel alignment: for a color camera the restored channels are moved onto green by a rigid
 sub-pixel shift measured on the blended target (align.py). This removes atmospheric dispersion,
 which the per-channel objects absorb during the fit.
 
 Outputs (in out_dir, stem = 'mfbd' + tag + '_even'/'_odd' when a half is selected):
   {stem}_target.tif   the restored image through an ideal telescope (see solver.py), float32,
                       linear, channels aligned, scaled so the planet's 99.9th percentile is 1. RGB
-                      for a colour camera, single plane for monochrome.
+                      for a color camera, single plane for monochrome.
   {stem}.npz          unscaled target and object images (C, H, W, channels aligned), plain mean
                       (not aligned), coverage alpha, frame indices used, wavelengths and cutoffs,
                       channel shifts, chi^2/N history per patch, and the sharpest frame with its
@@ -89,7 +89,7 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
 
     n_frames: use the n sharpest frames (default all). half: 'all', or 'even'/'odd' to use every
     other frame (two independent reconstructions for the Fourier ring correlation check).
-    align: rigidly align the output colour channels to green (colour cameras).
+    align: rigidly align the output color channels to green (color cameras).
     plots: write the diagnostic figures at the end.
     """
     prep_dir = pathlib.Path(prep_dir)
@@ -104,7 +104,7 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     if wl.size != C:
         raise ValueError(f'{meta["camera"]} data need {C} wavelength(s), got {wl.size}')
     if bayer and (patch % 2 or stride % 2):
-        raise ValueError('patch and stride must be even for a colour camera (keeps the Bayer pattern)')
+        raise ValueError('patch and stride must be even for a color camera (keeps the Bayer pattern)')
     device = select_device(device)
 
     idx = np.arange(stack.shape[0] if n_frames is None else min(n_frames, stack.shape[0]))
@@ -176,7 +176,7 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
         t0 = time.time()
         frames = np.asarray(stack[idx, y:y + patch, x:x + patch], np.float32) - sky_map[y:y + patch, x:x + patch]
         frames_t = torch.as_tensor(frames)
-        # Initial shifts from cross-correlating each frame with the mean (demosaiced luminance for colour)
+        # Initial shifts from cross-correlating each frame with the mean (demosaiced luminance for color)
         reg_img = bilinear_demosaic(frames_t, pattern).mean(-3) if bayer else frames_t
         init = estimate_shifts(reg_img, reg_img.mean(0))
         dec = PatchMFBD(frames_t, masks_patch, telescope, wl, gain=gain, read_variance=rvar, j_max=j_max,
