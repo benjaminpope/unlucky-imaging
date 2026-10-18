@@ -1,0 +1,332 @@
+"""Multi-frame blind deconvolution (MFBD) of one image patch.
+
+Forward model
+-------------
+Each of the K frames of a small patch (typically 64x64 px, smaller than the isoplanatic patch, so
+one point-spread function (PSF) per frame describes the whole patch) is modelled as
+
+    frame_k(x) = sum_c  M_c(x) * [ o_c  *  psf_{k,c}  *  delta(x - d_k) ](x)  +  noise
+
+* o_c is the unknown object (the planet) in colour channel c: one channel for a monochrome camera,
+  three (R, G, B) for a colour camera.
+* M_c is the observation mask of channel c: all ones for a monochrome camera; for a colour camera
+  the Bayer mask, 1 on the pixels that carry that colour filter and 0 elsewhere. Missing colour
+  pixels are therefore never interpolated (no demosaicing); seeing jitter dithers the frames, so
+  together they sample every colour at every pixel phase.
+* psf_{k,c} is computed from a model of the telescope pupil: an annulus (aperture with central
+  obstruction) carrying the wavefront phase of frame k, a sum of Zernike polynomials (Noll index
+  j = 4 .. j_max: defocus, astigmatism, coma, ...). The wavefront is a physical optical path
+  difference shared by all colours, so its phase in radians scales as lambda_ref / lambda_c.
+  The PSF pixel equals the camera pixel at each wavelength, i.e. the pupil radius on the FFT grid
+  is set by the diffraction cutoff D/lambda in cycles per pixel.
+* d_k is a per-frame sub-pixel image shift (dy, dx), fitted explicitly instead of the Zernike
+  tip/tilt terms (j = 2, 3). The mean shift over frames is held at zero: a shift common to all
+  frames is indistinguishable from a shift of the object, and pinning it keeps neighbouring
+  patches registered to each other.
+* Convolutions are evaluated with FFTs and are therefore periodic. Pixels within `border` px of
+  the patch edge get zero weight in the fit, so the wrap-around never touches the data; the object
+  there is free padding.
+
+Noise model and fit statistic
+-----------------------------
+Each pixel's variance is gain_c * mean + read_variance_c (photon transfer: gain in DN per
+photo-electron, read variance in DN^2), evaluated on the temporal mean of the frames. The fit
+minimises the weighted squared residuals (chi^2) over observed interior pixels; `chi2()` reports
+the raw chi^2 / N with N the number of data points, so values near 1 mean the model explains the
+data to the noise level.
+
+Algorithm
+---------
+Alternating minimisation:
+* Object step: for fixed PSFs the problem is linear least squares in the objects, solved by
+  preconditioned conjugate gradients (CG, an iterative solver for large symmetric linear systems).
+  The preconditioner is the Fourier-diagonal approximation of the normal operator, and a
+  Tikhonov (ridge) penalty mu * (|f| / (D/lambda))^p damps only frequencies near and beyond the
+  diffraction cutoff, where the data carry no information.
+* Wavefront step: for fixed objects, the per-frame Zernike coefficients and shifts are updated
+  with the Adam gradient optimiser (gradients by automatic differentiation through the PSF
+  computation), frames processed in chunks to bound memory. A small quadratic penalty on the
+  coefficients resolves the sign ambiguity of even Zernike modes.
+* The first few outer iterations fit shifts only: registration first, otherwise the blurry initial
+  object lets the wavefronts absorb image motion and the joint problem stalls.
+
+Output
+------
+`obj` is the restored object (sampled by the pixel grid and limited to the passband by the
+regularisation). `target_image()` multiplies it by the optical transfer function (OTF) of an ideal,
+unobstructed telescope (by default of the same aperture): what a single exposure through perfect
+optics and no atmosphere would show. This OTF falls smoothly to zero at D/lambda, so the image has
+no ringing from a hard frequency cut-off.
+"""
+import math
+
+import numpy as np
+import torch
+
+from .optics import Telescope, ideal_otf, zernike
+
+
+def select_device(device=None):
+    """torch device: the one requested, else CUDA, then Apple-silicon MPS, then CPU."""
+    if device:
+        return torch.device(device)
+    if torch.cuda.is_available():
+        return torch.device('cuda')
+    if torch.backends.mps.is_available():
+        return torch.device('mps')
+    return torch.device('cpu')
+
+
+def estimate_shifts(frames, ref):
+    """Sub-pixel shifts of frames (K, H, W) relative to ref (H, W), torch tensors.
+
+    FFT cross-correlation of Hann-windowed, mean-subtracted images, refined by a parabola through
+    the correlation peak and its neighbours. Returns (K, 2) float32 shifts (dy, dx) such that each
+    frame is approximately ref shifted by +(dy, dx).
+    """
+    h, w = ref.shape[-2:]
+    win = (torch.hann_window(h, periodic=False, device=frames.device)[:, None]
+           * torch.hann_window(w, periodic=False, device=frames.device)[None, :])
+    F = torch.fft.fft2((frames - frames.mean(dim=(-2, -1), keepdim=True)) * win)
+    R = torch.fft.fft2((ref - ref.mean()) * win)
+    xc = torch.fft.ifft2(F * torch.conj(R)).real  # peaks at +d
+    k = torch.arange(xc.shape[0], device=xc.device)
+    flat = xc.reshape(xc.shape[0], -1).argmax(dim=1)
+    py, px = flat // w, flat % w
+
+    def at(dy, dx):
+        return xc[k, (py + dy) % h, (px + dx) % w]
+
+    c0 = at(0, 0)
+    ym, yp, xm, xp = at(-1, 0), at(1, 0), at(0, -1), at(0, 1)
+    sy = 0.5 * (ym - yp) / (ym - 2 * c0 + yp + 1e-12)
+    sx = 0.5 * (xm - xp) / (xm - 2 * c0 + xp + 1e-12)
+    yy = py.float() + sy
+    xx = px.float() + sx
+    yy = torch.where(yy > h / 2, yy - h, yy)  # wrap to (-h/2, h/2]
+    xx = torch.where(xx > w / 2, xx - w, xx)
+    return torch.stack([yy, xx], dim=1).float()
+
+
+class PatchMFBD:
+    """Joint MFBD of one square patch, for monochrome or raw colour (Bayer) frames.
+
+    frames:      (K, N, N) float array or tensor in DN, sky/bias already subtracted. For a colour
+                 camera this is the raw mosaic; every pixel belongs to exactly one channel mask.
+    masks:       (C, N, N) observation masks: np.ones((1, N, N)) for monochrome, the Bayer masks
+                 (cfa.channel_masks) for colour.
+    telescope:   optics.Telescope (aperture, central obstruction, pixel scale).
+    wavelengths_nm: effective wavelength of each channel (length C).
+    gain, read_variance: photon-transfer noise parameters, scalars or one value per channel.
+    j_max:       highest Noll index of the Zernike wavefront basis (j = 4 .. j_max are fitted).
+    border:      width in px of the zero-weight frame around the patch.
+    target_aperture_mm: aperture of the ideal telescope used for target_image() (default: the
+                 real aperture).
+    reference_wavelength_nm: wavelength at which the wavefront coefficients are expressed in
+                 radians (default: the median channel wavelength).
+    chunk:       frames per batch in the wavefront step (memory vs speed).
+    """
+
+    def __init__(self, frames, masks, telescope: Telescope, wavelengths_nm, gain=1.0, read_variance=1.0,
+                 j_max=15, border=8, target_aperture_mm=None, reference_wavelength_nm=None,
+                 device=None, chunk=200):
+        self.device = select_device(device)
+        dev = self.device
+        self.data = torch.as_tensor(np.asarray(frames, np.float32) if not torch.is_tensor(frames) else frames,
+                                    dtype=torch.float32).to(dev)
+        self.K, self.N, n2 = self.data.shape
+        N = self.N
+        if n2 != N:
+            raise ValueError('patches must be square')
+        self.masks = torch.as_tensor(np.asarray(masks, np.float32), dtype=torch.float32).to(dev)
+        self.C = self.masks.shape[0]
+        self.wavelengths = np.asarray(wavelengths_nm, dtype=float).ravel()
+        if self.wavelengths.size != self.C:
+            raise ValueError(f'{self.C} channel masks but {self.wavelengths.size} wavelengths')
+        self.chunk = chunk
+        self.telescope = telescope
+
+        cut = [telescope.cutoff(lam) for lam in self.wavelengths]  # D/lambda, cycles per pixel
+        if max(cut) >= 1.0:
+            raise ValueError(f'diffraction cutoff {max(cut):.2f} cycles/px >= 1: the pixel scale is too coarse '
+                             'for this aperture and wavelength (check the telescope parameters)')
+        self.cutoff = cut
+
+        # Inverse-variance weights on observed interior pixels
+        interior = torch.zeros(N, N, device=dev)
+        interior[border:N - border, border:N - border] = 1.0
+        gain = torch.as_tensor(np.broadcast_to(np.asarray(gain, np.float32), (self.C,)).copy(), device=dev)
+        rvar = torch.as_tensor(np.broadcast_to(np.asarray(read_variance, np.float32), (self.C,)).copy(), device=dev)
+        mean = self.data.mean(0)
+        var0 = gain[:, None, None] * torch.clamp(mean, min=0.0)[None] + rvar[:, None, None]
+        self.W = self.masks * interior / var0  # (C, N, N)
+        self.n_obs = float((self.masks * interior).sum()) * self.K
+
+        # Frequency grids (cycles/px) in FFT order
+        f = torch.fft.fftfreq(N, device=dev)
+        self.fy, self.fx = f[:, None].expand(N, N), f[None, :].expand(N, N)
+        fr = torch.sqrt(self.fy ** 2 + self.fx ** 2)
+        self.rho = torch.stack([fr / c for c in cut])  # frequency in units of each channel's cutoff
+        t_scale = 1.0 if target_aperture_mm is None else target_aperture_mm / telescope.aperture_mm
+        self.target_otf = torch.stack([ideal_otf(fr / (c * t_scale)) for c in cut])
+
+        # Pupil and Zernike basis on each channel's pupil grid
+        u = torch.fft.fftfreq(N, device=dev) * N
+        uy, ux = u[:, None].expand(N, N), u[None, :].expand(N, N)
+        eps = telescope.obstruction_mm / telescope.aperture_mm
+        self.js = list(range(4, j_max + 1))
+        sub = (torch.arange(4, device=dev) + 0.5) / 4 - 0.5
+        pupils, bases = [], []
+        for c in range(self.C):
+            # The OTF is the pupil's autocorrelation, so a pupil of radius rc grid px passes
+            # frequencies up to 2 rc / N = cutoff cycles/px.
+            rc = 0.5 * cut[c] * N
+            cover = torch.zeros(N, N, device=dev)
+            for sy in sub:  # 4x4 sub-pixel sampling gives an anti-aliased pupil edge
+                for sx in sub:
+                    r = torch.sqrt((uy + sy) ** 2 + (ux + sx) ** 2) / rc
+                    cover += ((r <= 1.0) & (r >= eps)).float()
+            pupils.append(cover / 16.0)
+            r = torch.sqrt(uy ** 2 + ux ** 2) / rc
+            th = torch.atan2(uy, ux)
+            inside = (r <= 1.0).float()
+            bases.append(torch.stack([zernike(j, torch.clamp(r, max=1.0), th) * inside for j in self.js]))
+        self.pupil = torch.stack(pupils)  # (C, N, N)
+        self.basis = torch.stack(bases)   # (C, J, N, N)
+        lam_ref = float(np.median(self.wavelengths)) if reference_wavelength_nm is None else reference_wavelength_nm
+        self.phase_scale = torch.tensor(lam_ref / self.wavelengths, dtype=torch.float32, device=dev)
+
+        self.modes = torch.zeros(self.K, len(self.js), device=dev)  # radians rms at lam_ref
+        self.shifts = torch.zeros(self.K, 2, device=dev)             # px
+        self.obj = torch.zeros(self.C, N, N, device=dev)
+
+    # ------------------------------------------------------------------ forward model
+    def otf(self, modes, shifts):
+        """OTFs including the shift phase ramp, (k, C, N, N) complex, for k frames."""
+        phase = torch.einsum('kj,cjxy->kcxy', modes, self.basis) * self.phase_scale[None, :, None, None]
+        field = self.pupil[None] * torch.exp(1j * phase)
+        psf = torch.fft.ifft2(field).abs() ** 2
+        psf = psf / psf.sum(dim=(-2, -1), keepdim=True)
+        ramp = torch.exp(-2j * math.pi * (self.fy[None] * shifts[:, 0, None, None]
+                                          + self.fx[None] * shifts[:, 1, None, None]))
+        return torch.fft.fft2(psf) * ramp[:, None]
+
+    def _chunks(self):
+        for lo in range(0, self.K, self.chunk):
+            yield slice(lo, min(lo + self.chunk, self.K))
+
+    def _residual_loss(self, s, modes, shifts, O):
+        """0.5 * weighted sum of squared residuals for the frames in slice s."""
+        model = torch.fft.ifft2(self.otf(modes, shifts) * O[None]).real  # (k, C, N, N)
+        return 0.5 * (self.W[None] * (model - self.data[s, None]) ** 2).sum()
+
+    # ------------------------------------------------------------------ object step
+    def solve_object(self, n_iter=25, mu=1e-3, p=4.0, tol=1e-6):
+        """Least-squares objects for the current wavefronts and shifts (preconditioned CG)."""
+        with torch.no_grad():
+            H = [self.otf(self.modes[s], self.shifts[s]) for s in self._chunks()]
+            S = sum((h.abs() ** 2).sum(0) for h in H)            # (C, N, N)
+            wbar = self.W.sum(dim=(-2, -1)) / self.N ** 2         # mean weight per channel
+            diag = wbar[:, None, None] * S
+            reg = mu * (wbar * self.K)[:, None, None] * self.rho ** p
+            pinv = 1.0 / (diag + reg + 1e-12 * float(diag.max()))
+
+            def normal(o):
+                # (A^T W A + R) o, with A = convolve with each frame's PSF then mask
+                O = torch.fft.fft2(o)
+                acc = torch.zeros_like(o)
+                for h in H:
+                    m = torch.fft.ifft2(h * O[None]).real * self.W[None]
+                    acc += torch.fft.ifft2(torch.conj(h) * torch.fft.fft2(m)).real.sum(0)
+                return acc + torch.fft.ifft2(reg * O).real
+
+            rhs = torch.zeros_like(self.obj)
+            for s, h in zip(self._chunks(), H):
+                rhs += torch.fft.ifft2(torch.conj(h) * torch.fft.fft2(self.data[s, None] * self.W[None])).real.sum(0)
+
+            def prec(r):
+                return torch.fft.ifft2(torch.fft.fft2(r) * pinv).real
+
+            # Channels are independent systems: CG step sizes are computed per channel
+            x = self.obj.clone()
+            r = rhs - normal(x)
+            z = prec(r)
+            d = z.clone()
+            rz = (r * z).sum(dim=(-2, -1))
+            r0 = float((rhs ** 2).sum()) + 1e-30
+            for _ in range(n_iter):
+                Ad = normal(d)
+                alpha = rz / ((d * Ad).sum(dim=(-2, -1)) + 1e-30)
+                x = x + alpha[:, None, None] * d
+                r = r - alpha[:, None, None] * Ad
+                if float((r ** 2).sum()) / r0 < tol:
+                    break
+                z = prec(r)
+                rz_new = (r * z).sum(dim=(-2, -1))
+                d = z + (rz_new / (rz + 1e-30))[:, None, None] * d
+                rz = rz_new
+            self.obj = x
+
+    # ------------------------------------------------------------------ wavefront step
+    def fit_wavefronts(self, n_steps=40, lr_modes=0.05, lr_shift=0.05, lam_modes=1e-2, fit_modes=True):
+        """Adam updates of the per-frame Zernike coefficients and shifts for the current objects."""
+        modes = self.modes.clone().requires_grad_(fit_modes)
+        shifts = self.shifts.clone().requires_grad_(True)
+        groups = [{'params': [shifts], 'lr': lr_shift}]
+        if fit_modes:
+            groups.append({'params': [modes], 'lr': lr_modes})
+        opt = torch.optim.Adam(groups)
+        O = torch.fft.fft2(self.obj)
+        total = 0.0
+        for _ in range(n_steps):
+            opt.zero_grad()
+            total = 0.0
+            for s in self._chunks():
+                # Normalised by the number of data points so the learning rates do not depend on K or N
+                loss = (self._residual_loss(s, modes[s], shifts[s], O)
+                        + 0.5 * lam_modes * (modes[s] ** 2).sum() * self.n_obs / self.K) / self.n_obs
+                loss.backward()
+                total += float(loss.detach())
+            opt.step()
+            with torch.no_grad():
+                shifts -= shifts.mean(dim=0, keepdim=True)
+        self.modes = modes.detach()
+        self.shifts = shifts.detach()
+        return total
+
+    def chi2(self):
+        """Raw chi^2 / N over the observed interior pixels (N = number of data points)."""
+        with torch.no_grad():
+            O = torch.fft.fft2(self.obj)
+            c = sum(2.0 * float(self._residual_loss(s, self.modes[s], self.shifts[s], O)) for s in self._chunks())
+        return c / self.n_obs
+
+    def run(self, n_outer=14, cg_iter=25, adam_steps=40, mu=1e-3, p=4.0, lam_modes=1e-2,
+            lr_modes=0.05, lr_shift=0.05, shift_only_outer=3, log=None):
+        """Alternate object and wavefront steps; returns the chi^2/N after every object step."""
+        history = []
+        self.solve_object(n_iter=cg_iter, mu=mu, p=p)
+        history.append(self.chi2())
+        for it in range(n_outer):
+            self.fit_wavefronts(n_steps=adam_steps, lr_modes=lr_modes, lr_shift=lr_shift, lam_modes=lam_modes,
+                                fit_modes=it >= shift_only_outer)
+            self.solve_object(n_iter=cg_iter, mu=mu, p=p)
+            history.append(self.chi2())
+            if log:
+                log(f'  outer {it + 1}/{n_outer}: chi2/N = {history[-1]:.3f}, '
+                    f'wavefront rms = {self.wavefront_rms():.2f} rad, shift rms = {self.shift_rms():.2f} px')
+        return history
+
+    # ------------------------------------------------------------------ results
+    def wavefront_rms(self):
+        """Mean over frames of the rms wavefront phase (radians at the reference wavelength)."""
+        return float(self.modes.pow(2).sum(1).sqrt().mean())
+
+    def shift_rms(self):
+        """Mean over frames of the fitted image shift magnitude (px)."""
+        return float(self.shifts.pow(2).sum(1).sqrt().mean())
+
+    def target_image(self):
+        """Objects as imaged by an ideal unobstructed telescope, (C, N, N)."""
+        with torch.no_grad():
+            return torch.fft.ifft2(torch.fft.fft2(self.obj) * self.target_otf).real

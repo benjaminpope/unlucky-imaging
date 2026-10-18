@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.DS_Store
+# capture data and pipeline outputs
+*.ser
+*.npy
+*.npz
+*.tif
+*.tiff
+work/
+
+#agents.md file
+AGENTS.md
