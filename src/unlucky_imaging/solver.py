@@ -66,7 +66,8 @@ import math
 import numpy as np
 import torch
 
-from .optics import Telescope, ideal_otf, zernike
+from .bandpass import normalize_bands
+from .optics import ARCSEC, Telescope, ciddor_refractivity, polychromatic_ideal_otf, zernike
 
 
 def select_device(device=None):
@@ -119,20 +120,28 @@ class PatchMFBD:
     masks:       (C, N, N) observation masks: np.ones((1, N, N)) for monochrome, the Bayer masks
                  (cfa.channel_masks) for color.
     telescope:   optics.Telescope (aperture, central obstruction, pixel scale).
-    wavelengths_nm: effective wavelength of each channel (length C).
+    wavelengths_nm: monochromatic wavelength of each channel in nm (length C); optional when
+                 `bands` is provided. When `bands=None`, wrapped in `SpectralBand.monochromatic`
+                 so single-wavelength runs remain bit-identical.
     gain, read_variance: photon-transfer noise parameters, scalars or one value per channel.
     j_max:       highest Noll index of the Zernike wavefront basis (j = 4 .. j_max are fitted).
     border:      width in px of the zero-weight frame around the patch.
     target_aperture_mm: aperture of the ideal telescope used for target_image() (default: the
                  real aperture).
     reference_wavelength_nm: wavelength at which the wavefront coefficients are expressed in
-                 radians (default: the median channel wavelength).
-    chunk:       frames per batch in the wavefront step (memory vs speed).
+                 radians (default: the median channel effective wavelength).
+    chunk:       base frames per batch in the wavefront step (scaled as max(1, chunk // M)).
+    bands:       optional `SpectralBand` or sequence of `C` `SpectralBand` objects defining the
+                 polychromatic quadrature nodes and weights of each channel.
+    adr_vec:     optional deterministic atmospheric dispersion vector `(kappa_y, kappa_x)` =
+                 `tan(z) * (cos psi, sin psi)` pointing toward zenith in detector `(row, col)`
+                 coordinates; shifts bluer sub-wavelengths along `+adr_vec` via Ciddor (1996).
+    pressure_hpa, temp_c: ambient dry-air pressure [hPa] and temperature [C] for Ciddor ADR.
     """
 
-    def __init__(self, frames, masks, telescope: Telescope, wavelengths_nm, gain=1.0, read_variance=1.0,
+    def __init__(self, frames, masks, telescope: Telescope, wavelengths_nm=None, gain=1.0, read_variance=1.0,
                  j_max=15, border=8, target_aperture_mm=None, reference_wavelength_nm=None,
-                 device=None, chunk=200):
+                 device=None, chunk=200, bands=None, adr_vec=None, pressure_hpa=1006.0, temp_c=20.0):
         self.device = select_device(device)
         dev = self.device
         self.data = torch.as_tensor(np.asarray(frames, np.float32) if not torch.is_tensor(frames) else frames,
@@ -143,17 +152,30 @@ class PatchMFBD:
             raise ValueError('patches must be square')
         self.masks = torch.as_tensor(np.asarray(masks, np.float32), dtype=torch.float32).to(dev)
         self.C = self.masks.shape[0]
-        self.wavelengths = np.asarray(wavelengths_nm, dtype=float).ravel()
-        if self.wavelengths.size != self.C:
-            raise ValueError(f'{self.C} channel masks but {self.wavelengths.size} wavelengths')
+        self.bands = normalize_bands(wavelengths_nm=wavelengths_nm, bands=bands, n_channels=self.C)
+        self.wavelengths = np.array([b.effective_wavelength_nm for b in self.bands], dtype=float)
+        self.M = max(len(b.wavelengths_nm) for b in self.bands)
         self.chunk = chunk
         self.telescope = telescope
+        self.pressure_hpa = float(pressure_hpa)
+        self.temp_c = float(temp_c)
 
-        cut = [telescope.cutoff(lam) for lam in self.wavelengths]  # D/lambda, cycles per pixel
-        if max(cut) >= 1.0:
-            raise ValueError(f'diffraction cutoff {max(cut):.2f} cycles/px >= 1: the pixel scale is too coarse '
+        if adr_vec is not None:
+            av = np.asarray(adr_vec, dtype=np.float64).ravel()
+            if av.size != 2 or not np.all(np.isfinite(av)):
+                raise ValueError('adr_vec must be a finite 2-element sequence (kappa_y, kappa_x)')
+            self.adr_vec = (float(av[0]), float(av[1]))
+        else:
+            self.adr_vec = None
+
+        cut_pairs = [telescope.band_cutoff(b) for b in self.bands]
+        cut = [c_e for c_e, _ in cut_pairs]
+        cut_max = [c_m for _, c_m in cut_pairs]
+        if max(cut_max) >= 1.0:
+            raise ValueError(f'diffraction cutoff {max(cut_max):.2f} cycles/px >= 1: the pixel scale is too coarse '
                              'for this aperture and wavelength (check the telescope parameters)')
         self.cutoff = cut
+        self.cutoff_max = cut_max
 
         # Inverse-variance weights on observed interior pixels
         interior = torch.zeros(N, N, device=dev)
@@ -169,39 +191,79 @@ class PatchMFBD:
         f = torch.fft.fftfreq(N, device=dev)
         self.fy, self.fx = f[:, None].expand(N, N), f[None, :].expand(N, N)
         fr = torch.sqrt(self.fy ** 2 + self.fx ** 2)
-        self.rho = torch.stack([fr / c for c in cut])  # frequency in units of each channel's cutoff
+        self.rho = torch.stack([fr / c for c in cut])  # frequency in units of each channel's effective cutoff
         t_scale = 1.0 if target_aperture_mm is None else target_aperture_mm / telescope.aperture_mm
-        self.target_otf = torch.stack([ideal_otf(fr / (c * t_scale)) for c in cut])
+        self.target_otf = torch.stack([polychromatic_ideal_otf(fr, telescope, b, scale=t_scale) for b in self.bands])
 
-        # Pupil and Zernike basis on each channel's pupil grid
-        u = torch.fft.fftfreq(N, device=dev) * N
-        uy, ux = u[:, None].expand(N, N), u[None, :].expand(N, N)
-        eps = telescope.obstruction_mm / telescope.aperture_mm
+        # Pupil, Zernike basis, quadrature weights, phase scaling and intra-band Ciddor ADR offsets
         self.js = list(range(4, j_max + 1))
-        sub = (torch.arange(4, device=dev) + 0.5) / 4 - 0.5
-        pupils, bases = [], []
-        for c in range(self.C):
-            # The OTF is the pupil's autocorrelation, so a pupil of radius rc grid px passes
-            # frequencies up to 2 rc / N = cutoff cycles/px.
-            rc = 0.5 * cut[c] * N
-            cover = torch.zeros(N, N, device=dev)
-            for sy in sub:  # 4x4 sub-pixel sampling gives an anti-aliased pupil edge
-                for sx in sub:
-                    r = torch.sqrt((uy + sy) ** 2 + (ux + sx) ** 2) / rc
-                    cover += ((r <= 1.0) & (r >= eps)).float()
-            pupils.append(cover / 16.0)
-            r = torch.sqrt(uy ** 2 + ux ** 2) / rc
-            th = torch.atan2(uy, ux)
-            inside = (r <= 1.0).float()
-            bases.append(torch.stack([zernike(j, torch.clamp(r, max=1.0), th) * inside for j in self.js]))
-        self.pupil = torch.stack(pupils)  # (C, N, N)
-        self.basis = torch.stack(bases)   # (C, J, N, N)
-        lam_ref = float(np.median(self.wavelengths)) if reference_wavelength_nm is None else reference_wavelength_nm
-        self.phase_scale = torch.tensor(lam_ref / self.wavelengths, dtype=torch.float32, device=dev)
+        lam_ref = float(np.median(self.wavelengths)) if reference_wavelength_nm is None else float(reference_wavelength_nm)
+        self.reference_wavelength_nm = lam_ref
+
+        w_np = np.zeros((self.C, self.M), dtype=np.float64)
+        ps_np = np.zeros((self.C, self.M), dtype=np.float64)
+        dn_np = np.zeros((self.C, self.M), dtype=np.float64)
+        px_rad = telescope.pixel_scale_arcsec * ARCSEC
+        for c, b in enumerate(self.bands):
+            n_vals = ciddor_refractivity(b.wavelengths_nm, pressure_hpa=self.pressure_hpa, temp_c=self.temp_c)
+            n_bar = float(np.sum(np.asarray(b.weights, dtype=np.float64) * n_vals))
+            for q, (lam_q, w_q) in enumerate(zip(b.wavelengths_nm, b.weights)):
+                w_np[c, q] = w_q
+                ps_np[c, q] = lam_ref / lam_q
+                dn_np[c, q] = (n_vals[q] - n_bar) / px_rad
+        self._band_weights_np = w_np
+        self._phase_scale_np = ps_np
+        self._delta_n_rad_to_px_np = dn_np
+        self._dtype_cache = {}
+
+        (self.uy, self.ux, self.fy, self.fx, self.pupil, self.basis,
+         self.band_weights, self.phase_scale, self.delta_n_rad_to_px) = self._build_optics_tensors(torch.float32, dev)
 
         self.modes = torch.zeros(self.K, len(self.js), device=dev)  # radians rms at lam_ref
         self.shifts = torch.zeros(self.K, 2, device=dev)             # px
         self.obj = self.initial_object()
+
+    def _build_optics_tensors(self, rdtype: torch.dtype, dev: torch.device):
+        key = (rdtype, dev)
+        if key in self._dtype_cache:
+            return self._dtype_cache[key]
+        N = self.N
+        f = torch.fft.fftfreq(N, dtype=rdtype, device=dev)
+        fy, fx = f[:, None].expand(N, N), f[None, :].expand(N, N)
+        u = f * N
+        uy, ux = u[:, None].expand(N, N), u[None, :].expand(N, N)
+        eps = self.telescope.obstruction_mm / self.telescope.aperture_mm
+        sub = (torch.arange(4, dtype=rdtype, device=dev) + 0.5) / 4 - 0.5
+        pupils_c, bases_c = [], []
+        for c, b in enumerate(self.bands):
+            pupils_q, bases_q = [], []
+            for q in range(self.M):
+                if q < len(b.wavelengths_nm):
+                    lam_q = b.wavelengths_nm[q]
+                    rc = 0.5 * self.telescope.cutoff(lam_q) * N
+                    cover = torch.zeros(N, N, dtype=rdtype, device=dev)
+                    for sy in sub:  # 4x4 sub-pixel sampling gives an anti-aliased pupil edge
+                        for sx in sub:
+                            r = torch.sqrt((uy + sy) ** 2 + (ux + sx) ** 2) / rc
+                            cover += ((r <= 1.0) & (r >= eps)).to(rdtype)
+                    pupils_q.append(cover / 16.0)
+                    r = torch.sqrt(uy ** 2 + ux ** 2) / rc
+                    th = torch.atan2(uy, ux)
+                    inside = (r <= 1.0).to(rdtype)
+                    bases_q.append(torch.stack([zernike(j, torch.clamp(r, max=1.0), th) * inside for j in self.js]))
+                else:
+                    pupils_q.append(torch.zeros(N, N, dtype=rdtype, device=dev))
+                    bases_q.append(torch.zeros(len(self.js), N, N, dtype=rdtype, device=dev))
+            pupils_c.append(torch.stack(pupils_q))
+            bases_c.append(torch.stack(bases_q))
+        pupil = torch.stack(pupils_c)  # (C, M, N, N)
+        basis = torch.stack(bases_c)   # (C, M, J, N, N)
+        w_mat = torch.as_tensor(self._band_weights_np, dtype=rdtype, device=dev)
+        p_scale = torch.as_tensor(self._phase_scale_np, dtype=rdtype, device=dev)
+        dn_mat = torch.as_tensor(self._delta_n_rad_to_px_np, dtype=rdtype, device=dev)
+        res = (uy, ux, fy, fx, pupil, basis, w_mat, p_scale, dn_mat)
+        self._dtype_cache[key] = res
+        return res
 
     def initial_object(self):
         """Starting objects (C, N, N): the temporal mean of the frames, with each channel's missing
@@ -223,18 +285,37 @@ class PatchMFBD:
 
     # ------------------------------------------------------------------ forward model
     def otf(self, modes, shifts):
-        """OTFs including the shift phase ramp, (k, C, N, N) complex, for k frames."""
-        phase = torch.einsum('kj,cjxy->kcxy', modes, self.basis) * self.phase_scale[None, :, None, None]
-        field = self.pupil[None] * torch.exp(1j * phase)
-        psf = torch.fft.ifft2(field).abs() ** 2
-        psf = psf / psf.sum(dim=(-2, -1), keepdim=True)
-        ramp = torch.exp(-2j * math.pi * (self.fy[None] * shifts[:, 0, None, None]
-                                          + self.fx[None] * shifts[:, 1, None, None]))
-        return torch.fft.fft2(psf) * ramp[:, None]
+        """Polychromatic + intra-band ADR OTFs including the shift phase ramp, (k, C, N, N) complex."""
+        rdtype = torch.promote_types(modes.dtype, shifts.dtype)
+        uy, ux, fy, fx, pupil, basis, w_mat, p_scale, dn_mat = self._build_optics_tensors(rdtype, modes.device)
+
+        psf_poly = None
+        for q in range(self.M):
+            w_np_q = self._band_weights_np[:, q]
+            if w_np_q.max() <= 0.0:
+                continue
+            w_q = w_mat[:, q]
+            phase = torch.einsum('kj,cjxy->kcxy', modes, basis[:, q]) * p_scale[:, q][None, :, None, None]
+            if self.adr_vec is not None:
+                dn_q = dn_mat[:, q][None, :, None, None]
+                phase = phase - (2.0 * math.pi / self.N) * dn_q * (self.adr_vec[0] * uy + self.adr_vec[1] * ux)
+            field = pupil[:, q][None] * torch.exp(1j * phase)
+            psf_q = torch.fft.ifft2(field).abs() ** 2
+            denom = psf_q.sum(dim=(-2, -1), keepdim=True)
+            if w_np_q.min() <= 0.0:
+                denom = denom.clamp_min(1e-12)
+            psf_q = psf_q / denom
+            term = psf_q if self.M == 1 else w_q[None, :, None, None] * psf_q
+            psf_poly = term if psf_poly is None else psf_poly + term
+
+        ramp = torch.exp(-2j * math.pi * (fy[None] * shifts[:, 0, None, None]
+                                          + fx[None] * shifts[:, 1, None, None]))
+        return torch.fft.fft2(psf_poly) * ramp[:, None]
 
     def _chunks(self):
-        for lo in range(0, self.K, self.chunk):
-            yield slice(lo, min(lo + self.chunk, self.K))
+        step = max(1, self.chunk // self.M)
+        for lo in range(0, self.K, step):
+            yield slice(lo, min(lo + step, self.K))
 
     def _residual_loss(self, s, modes, shifts, O):
         """0.5 * weighted sum of squared residuals for the frames in slice s."""

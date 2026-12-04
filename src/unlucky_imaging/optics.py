@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-ARCSEC = math.pi / 180.0 / 3600.0  # radians per arcsecond
+from .bandpass import ARCSEC, SpectralBand, ciddor_refractivity, preset_bands
 
 
 @dataclass
@@ -34,6 +34,14 @@ class Telescope:
     def sampling(self, wavelength_nm):
         """Nyquist sampling factor: 1.0 = critically sampled (cutoff at 0.5 cycles/px), > 1 oversampled."""
         return 0.5 / self.cutoff(wavelength_nm)
+
+    def band_cutoff(self, band: SpectralBand) -> tuple[float, float]:
+        """Return (effective_cutoff, max_blue_edge_cutoff) in cycles/px for a SpectralBand."""
+        c_max = float(self.cutoff(band.min_wavelength_nm))
+        if len(band.wavelengths_nm) == 1:
+            return c_max, c_max
+        c_eff = float(sum(w * self.cutoff(lam) for w, lam in zip(band.weights, band.wavelengths_nm)))
+        return c_eff, c_max
 
 
 def noll_to_nm(j):
@@ -77,3 +85,31 @@ def ideal_otf(rho):
         return 2.0 / math.pi * (torch.arccos(r) - r * torch.sqrt(1.0 - r ** 2))
     r = np.minimum(np.asarray(rho, dtype=float), 1.0)
     return 2.0 / np.pi * (np.arccos(r) - r * np.sqrt(1.0 - r ** 2))
+
+
+def polychromatic_ideal_otf(fr, telescope: Telescope, band: SpectralBand, scale: float = 1.0):
+    """Flux-weighted broadband OTF of an ideal unobstructed circular aperture.
+
+    fr: spatial frequency radius in cycles/px (numpy array or torch tensor).
+    scale: ratio target_aperture_mm / telescope.aperture_mm (default 1.0).
+    """
+    if len(band.wavelengths_nm) == 1:
+        return ideal_otf(fr / (telescope.cutoff(band.wavelengths_nm[0]) * scale))
+    out = None
+    for w, lam in zip(band.weights, band.wavelengths_nm):
+        term = w * ideal_otf(fr / (telescope.cutoff(lam) * scale))
+        out = term if out is None else out + term
+    return out
+
+
+__all__ = [
+    'ARCSEC',
+    'SpectralBand',
+    'Telescope',
+    'ciddor_refractivity',
+    'ideal_otf',
+    'noll_to_nm',
+    'polychromatic_ideal_otf',
+    'preset_bands',
+    'zernike',
+]

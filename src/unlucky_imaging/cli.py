@@ -10,6 +10,7 @@ Commands
   synthetic   generate a synthetic planetary video with known truth (for testing)
 """
 import argparse
+import math
 import pathlib
 import sys
 
@@ -27,6 +28,72 @@ def _floats(text):
 def _size(text):
     h, _, w = text.lower().partition('x')
     return int(h), int(w or h)
+
+
+def _n_wavelengths(text):
+    t = text.strip().lower()
+    if t == 'auto':
+        return 'auto'
+    n = int(t)
+    if n < 1:
+        raise argparse.ArgumentTypeError('--n-wavelengths must be "auto" or an integer >= 1')
+    return n
+
+
+def _sed(text):
+    t = text.strip()
+    low = t.lower()
+    if low in ('solar', 'sun', 'antares', 'achernar', 'vega', 'flat'):
+        return low
+    try:
+        val = float(t)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f'invalid --sed {text!r}: give solar, antares, achernar, vega, flat, or Kelvin temperature'
+        ) from exc
+    if not math.isfinite(val) or val <= 0:
+        raise argparse.ArgumentTypeError('--sed temperature must be finite and > 0 K')
+    return val
+
+
+def _zenith_angle(text):
+    try:
+        z = float(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'invalid --zenith-angle {text!r}') from exc
+    if not math.isfinite(z) or not (0.0 <= z < 89.0):
+        raise argparse.ArgumentTypeError(f'--zenith-angle must satisfy 0 <= z < 89 deg, got {z}')
+    return z
+
+
+def _dispersion_angle(text):
+    try:
+        ang = float(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'invalid --dispersion-angle {text!r}') from exc
+    if not math.isfinite(ang):
+        raise argparse.ArgumentTypeError(f'--dispersion-angle must be finite, got {ang}')
+    return ang
+
+
+def _pressure(text):
+    try:
+        p = float(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'invalid --pressure {text!r}') from exc
+    if not math.isfinite(p) or p <= 0.0:
+        raise argparse.ArgumentTypeError(f'--pressure must be finite and > 0 hPa, got {p}')
+    return p
+
+
+def _temperature(text):
+    try:
+        t = float(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'invalid --temperature {text!r}') from exc
+    if not math.isfinite(t) or t <= -273.15:
+        raise argparse.ArgumentTypeError(f'--temperature must be finite and > -273.15 C, got {t}')
+    return t
 
 
 # ---------------------------------------------------------------------------- argument groups
@@ -57,8 +124,28 @@ def _add_telescope_args(p):
 def _add_deconv_args(p):
     g = p.add_argument_group('deconvolution')
     g.add_argument('--wavelengths', type=_floats,
-                   help='effective wavelength(s) in nm, comma separated: R,G,B for a color camera '
-                        '(default 650,530,460), one value for monochrome (default 550)')
+                   help='monochromatic wavelength(s) in nm, comma separated: R,G,B for a color camera, '
+                        'one value for monochrome (mutually exclusive with --bandpass)')
+    g.add_argument('--bandpass',
+                   help='broadband filter preset (bayer_starvis, sloan_r, sloan_g, sloan_i, zwo_g, zwo_r, zwo_b, '
+                        'luminance, halpha, sii, ir685) or path to a throughput CSV '
+                        '(default: bayer_starvis for color, 550 nm monochromatic for mono)')
+    g.add_argument('--n-wavelengths', type=_n_wavelengths, default='auto',
+                   help='quadrature wavelengths per band: auto or integer >= 1 (default: auto)')
+    g.add_argument('--sed', type=_sed, default='solar',
+                   help='source spectrum for broadband weighting: solar, antares, achernar, vega, flat, '
+                        'or Kelvin temperature (default: solar)')
+    g.add_argument('--adr', choices=['auto', 'geometry', 'off'], default='auto',
+                   help='intra-band atmospheric dispersion model: auto (3-channel Ciddor fit on Bayer, '
+                        'geometric when --zenith-angle > 0 on mono), geometry, or off (default: auto)')
+    g.add_argument('--zenith-angle', type=_zenith_angle, default=0.0,
+                   help='zenith angle z in degrees (0 <= z < 89) for atmospheric dispersion (default: 0)')
+    g.add_argument('--dispersion-angle', type=_dispersion_angle, default=0.0,
+                   help='zenith / dispersion direction angle in degrees on detector (0 = +y, 90 = +x; default: 0)')
+    g.add_argument('--pressure', type=_pressure, default=1006.0,
+                   help='ambient dry-air pressure in hPa for Ciddor refractivity (default: 1006)')
+    g.add_argument('--temperature', type=_temperature, default=20.0,
+                   help='ambient air temperature in C for Ciddor refractivity (default: 20)')
     g.add_argument('--frames', type=int, help='use the N sharpest prepared frames (default: all)')
     g.add_argument('--outer', type=int, default=14, help='outer (object/wavefront) iterations (default 14)')
     g.add_argument('--jmax', type=int, default=15, help='highest Zernike (Noll) index fitted (default 15)')
@@ -86,9 +173,14 @@ def _telescope(args):
 
 
 def _deconv_kwargs(args):
-    return dict(telescope=_telescope(args), wavelengths_nm=args.wavelengths, n_frames=args.frames,
-                tag=args.tag, patch=args.patch, stride=args.stride, border=args.border, j_max=args.jmax,
-                n_outer=args.outer, mu=args.mu, target_aperture_mm=args.target_aperture,
+    if args.wavelengths is not None and args.bandpass is not None:
+        sys.exit('error: give either --wavelengths or --bandpass, not both')
+    return dict(telescope=_telescope(args), wavelengths_nm=args.wavelengths, bandpass=args.bandpass,
+                n_wavelengths=args.n_wavelengths, sed=args.sed, adr=args.adr,
+                zenith_deg=args.zenith_angle, dispersion_deg=args.dispersion_angle,
+                pressure_hpa=args.pressure, temp_c=args.temperature,
+                n_frames=args.frames, tag=args.tag, patch=args.patch, stride=args.stride, border=args.border,
+                j_max=args.jmax, n_outer=args.outer, mu=args.mu, target_aperture_mm=args.target_aperture,
                 signal_threshold=args.threshold, device=args.device, align=args.align, log=_log)
 
 
@@ -159,12 +251,17 @@ def cmd_synthetic(args):
     from .synthetic import make_video, write_ser
     tel = Telescope(args.aperture, args.obstruction, args.pixel_scale)
     video = make_video(camera=args.camera, n_frames=args.frames, size=args.size, telescope=tel,
-                       r0_cm=args.r0, seed=args.seed)
+                       r0_cm=args.r0, seed=args.seed, bands=args.bandpass, sed=args.sed,
+                       zenith_deg=args.zenith_angle, dispersion_deg=args.dispersion_angle,
+                       pressure_hpa=args.pressure, temp_c=args.temperature)
     out = pathlib.Path(args.output)
     write_ser(out, video)
     truth = out.with_name(out.stem + '_truth.npz')
+    adr_arr = (np.asarray(video['adr_vec'], dtype=np.float64)
+               if video['adr_vec'] is not None else np.zeros(2, dtype=np.float64))
     np.savez(truth, objects=video['objects'], target=video['target'], shifts=video['shifts'],
-             wavelengths_nm=np.asarray(video['wavelengths_nm']))
+             wavelengths_nm=np.asarray(video['wavelengths_nm']),
+             adr_vec=adr_arr, adr_active=np.bool_(video['adr_vec'] is not None))
     _log(f'wrote {out} ({args.frames} frames, {args.size}x{args.size}, {args.camera}) and {truth}')
 
 
@@ -232,6 +329,16 @@ def build_parser():
     p.add_argument('--aperture', type=float, default=235.0, help='mm (default 235)')
     p.add_argument('--obstruction', type=float, default=85.0, help='mm (default 85)')
     p.add_argument('--pixel-scale', type=float, default=0.1665, help='arcsec/px (default 0.1665)')
+    p.add_argument('--bandpass', help='optional broadband preset or throughput CSV for polychromatic truth')
+    p.add_argument('--sed', type=_sed, default='solar', help='source SED for broadband truth (default: solar)')
+    p.add_argument('--zenith-angle', type=_zenith_angle, default=0.0,
+                   help='zenith angle z in degrees (0 <= z < 89) for ADR (default: 0)')
+    p.add_argument('--dispersion-angle', type=_dispersion_angle, default=0.0,
+                   help='dispersion direction angle in degrees on detector (default: 0)')
+    p.add_argument('--pressure', type=_pressure, default=1006.0,
+                   help='ambient dry-air pressure in hPa for Ciddor refractivity (default: 1006)')
+    p.add_argument('--temperature', type=_temperature, default=20.0,
+                   help='ambient air temperature in C for Ciddor refractivity (default: 20)')
     p.set_defaults(func=cmd_synthetic)
     return ap
 

@@ -72,14 +72,14 @@ them, calibrates the noise, deconvolves, and (with `--frc`) runs a resolution ch
 If you don't know the pixel scale, give the effective focal length (including any Barlow) and the
 camera's pixel size instead: `--focal-length 3590 --pixel-size 2.9`.
 
-A monochrome capture works the same way. Give the effective wavelength of the filter you used: it
-sets the size of the diffraction pattern the model expects.
+A monochrome capture works the same way. Give a broadband filter preset (or throughput CSV) with
+`--bandpass`, or a single effective wavelength with `--wavelengths`:
 
 ```bash
 unlucky-imaging run ~/Astro/2026-12-28/Mars/mars_001.ser \
     -o ~/Astro/work/mars_001 \
     --aperture 235 --obstruction 85 --pixel-scale 0.12 \
-    --wavelengths 650
+    --bandpass sloan_r
 ```
 
 The stages can also be run separately, for example to try different deconvolution settings on
@@ -180,10 +180,13 @@ frame_k(x) = Σ_c  M_c(x) · [ object_c ⊛ PSF_k,c ⊛ shift(d_k) ](x)  +  nois
 * `PSF_k,c` is computed from optics, not fitted pixel by pixel. The telescope pupil is an annulus
   (aperture minus central obstruction) carrying frame *k*'s wavefront error. The wavefront is a sum
   of **Zernike polynomials**, the standard set of optical aberrations: Noll indices 4–15 by default
-  (defocus, astigmatism, coma, trefoil, spherical aberration and the next order up). The PSF is the
-  squared modulus of the pupil field's Fourier transform. The wavefront is a physical path
-  difference, so the three colors share it, with phase ∝ 1/wavelength. This coupling lets the well
-  sampled green channel help constrain red and blue.
+  (defocus, astigmatism, coma, trefoil, spherical aberration and the next order up). For broadband
+  filters (`--bandpass`), each channel's filter × detector × source throughput is compressed via
+  Stieltjes–Golub–Welsch quadrature in wavenumber ($\sigma = 1/\lambda$) into $M$ sub-wavelengths
+  whose diffraction PSFs (including intra-band Ciddor atmospheric differential refraction) are
+  summed incoherently before a single forward FFT, adding zero cost to the object step. The
+  wavefront is a physical path difference, so all channels and sub-wavelengths share it with phase
+  $\propto 1/\lambda$. This coupling lets the well-sampled green channel help constrain red and blue.
 * `d_k` is a per-frame sub-pixel image shift (the residual from the integer alignment, plus
   seeing-induced image motion). It replaces the Zernike tip/tilt terms. The average shift over all
   frames is held at zero, so neighbouring patches stay registered to each other.
@@ -264,7 +267,8 @@ diffraction cutoff marked.
 | **Raw, linear, never-resampled data** | Interpolation (demosaicing, sub-pixel registration, de-rotation) correlates the noise between pixels and smooths detail before the fit sees it. Integer (even, for color) shifts preserve every original pixel value and its color. |
 | **No demosaicing; Bayer masks in the model** | At typical planetary image scales, red and blue are sampled on every second row and column only, coarser than the optics resolve. Demosaicing then invents detail and leaves axis-aligned artifacts that deconvolution amplifies. The model compares each pixel only with its own color. |
 | **One wavefront shared by all colors** | The atmosphere's path-length error is (nearly) the same for all visible wavelengths. Sharing it gives the poorly sampled red and blue channels the green channel's wavefront information. |
-| **Effective wavelengths 650 / 530 / 460 nm** for R / G / B | Typical centroids of the red, green and blue filter responses of CMOS sensors. Each color is modelled at one wavelength (the spread of wavelengths within a filter is neglected). Override with `--wavelengths` if you know your camera's response. For mono, give your filter's centre wavelength (default 550 nm). |
+| **Broadband passband quadrature (`bayer_starvis` default for colour)** | Real astronomical and Bayer colour filters span $\Delta\lambda/\lambda \approx 16\text{--}53\%$. Stieltjes quadrature in $\sigma = 1/\lambda$ (`M = 5` per channel by default for Sony Starvis colour sensors, or `--bandpass sloan_r`, `zwo_g`, `luminance`, `ir685`, CSV) eliminates monochromatic Airy-ringing artefacts in the PSF wings while keeping object-step cost unchanged. Pass `--wavelengths` for single-wavelength ($M = 1$) mode. |
+| **Deterministic intra-band ADR (`--adr auto`)** | On Bayer captures, inter-channel $(R - G, B - G)$ offsets on the initial stack determine the exact post-ADC Ciddor (1996) dispersion vector on the sensor (gated by a 2-DoF collinearity check so intrinsic colour features never trigger false dispersion). On monochrome captures, `--zenith-angle` and `--dispersion-angle` supply the dispersion geometry. |
 | **Zernike modes 4–15** (`--jmax 15`) | An amateur aperture spans only a few Fried lengths (the seeing coherence scale), so low-order aberrations dominate. More modes fit noise and slow the fit. |
 | **Explicit per-frame shifts instead of tip/tilt; zero mean** | A shift common to all frames can't be told apart from a shift of the planet. Pinning the mean keeps patches aligned to each other, which avoids seams and warps. |
 | **64 px patches, 32 px spacing, 8 px border** | Big enough to constrain the wavefront fit, small enough for seeing to be roughly uniform within. Overlap gives smooth blending. Smaller patches follow varying seeing better but give a noisier wavefront fit. |
@@ -283,7 +287,13 @@ diffraction cutoff marked.
 | `--jmax` | 15 | must complete a Zernike order: 10, 15, 21, 28 |
 | `--patch`, `--stride` | 64, 32 | keep stride ≈ patch / 2. Must be even for color cameras. |
 | `--mu` | 1e-3 | larger = smoother, less noise near the resolution limit |
-| `--wavelengths` | 650,530,460 / 550 | see above |
+| `--bandpass` | `bayer_starvis` (colour) / off (mono) | broadband filter preset (`bayer_starvis`, `sloan_g`, `sloan_r`, `sloan_i`, `zwo_b`, `zwo_g`, `zwo_r`, `luminance`, `halpha`, `sii`, `ir685`) or two-column throughput CSV |
+| `--n-wavelengths` | `auto` | Stieltjes quadrature nodes $M$ per channel (`auto` chooses 1 for narrowband, 5–9 for broadband at zenith, escalating up to 31 under strong atmospheric dispersion) |
+| `--sed` | `solar` | source photon spectrum (`solar`, `antares`, `achernar`, `vega`, `flat`, or Kelvin temperature) |
+| `--adr` | `auto` | intra-band atmospheric dispersion (`auto`, `geometry`, or `off`) |
+| `--zenith-angle`, `--dispersion-angle` | `0`, `0` | zenith distance $z$ ($0 \le z < 89^\circ$) and detector dispersion angle (deg) for geometric ADR |
+| `--pressure`, `--temperature` | `1006`, `20` | ambient dry-air pressure (hPa) and temperature (°C) for Ciddor (1996) refractivity |
+| `--wavelengths` | off (colour) / `550` (mono) | explicit monochromatic wavelength(s) in nm (`R,G,B` or single mono value; mutually exclusive with `--bandpass`) |
 | `--target-aperture` | your aperture | see "The output image" |
 | `--no-align-channels` | off | keep the color channels as fitted (no dispersion correction) |
 | `--device` | auto | `cuda`, `mps` or `cpu` |
@@ -296,8 +306,12 @@ the pixel scale is almost certainly wrong.
 ## Run time
 
 Deconvolution dominates. Its cost is roughly proportional to (number of frames) × (patches
-containing the planet) × (outer iterations). Measured on an Apple-silicon laptop GPU (MPS), with
-the default 64 px patches and 14 outer iterations:
+containing the planet) × (outer iterations). The linear conjugate-gradient object step uses a
+single precomputed OTF per channel regardless of `--n-wavelengths`, while the 40-step Adam
+wavefront pass evaluates $M$ sub-wavelength pupil FFTs per channel, so the $M = 5$
+`bayer_starvis` colour default runs roughly 2–3× slower per patch than the single-wavelength
+($M = 1$, `--wavelengths 650,530,460`) timings measured on an Apple-silicon laptop GPU (MPS)
+with 64 px patches and 14 outer iterations below:
 
 | capture | frames prepared | prep | frames deconvolved | planet patches | deconvolution |
 |---|---|---|---|---|---|
@@ -314,10 +328,11 @@ partial result while it runs. For a first look, use `--frames 200`.
   fit can stall in a local minimum. The restored image is then still better than the average, but
   well short of what perfect knowledge of the wavefronts would give. Prefer frame counts and
   `--keep` values that exclude the worst frames.
-* **Polychromatic blur** within each color filter is not modelled. **Atmospheric dispersion**
-  between the color channels is removed from the output by a rigid shift, but the dispersion
-  smear *within* each filter's band remains. Use an atmospheric dispersion corrector (ADC) for
-  low planets.
+* **Atmospheric dispersion on uncalibrated monochrome captures.** On colour cameras, both inter-band
+  shifts and post-ADC intra-band dispersion smear are inferred automatically from the three Bayer
+  channels (`--adr auto`). On monochrome `.ser` captures without `--zenith-angle` and
+  `--dispersion-angle`, intra-band dispersion defaults to zero; an atmospheric dispersion corrector
+  (ADC) or explicit geometry flags remain recommended at low elevation.
 * **Anisoplanatism within a patch.** One blur per frame is assumed for each 64 px patch. On real
   data the image motion differs between patch centres 32 px apart by roughly 0.5–1 px rms, so each
   patch's solution is a compromise. Smaller patches follow this better but constrain each

@@ -76,6 +76,7 @@ def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 
     e, o = np.load(even_npz), np.load(odd_npz)
     A, B = e[key], o[key]
     cut = np.asarray(e['cutoff_cycles_per_px'], float)
+    cut_max = np.asarray(e['cutoff_max_cycles_per_px'], float) if 'cutoff_max_cycles_per_px' in e else cut
     names = CHANNEL_NAMES.get(A.shape[0], tuple(str(i) for i in range(A.shape[0])))
     y0, y1, x0, x1 = planet_box(e['mean'].mean(0))
 
@@ -86,10 +87,12 @@ def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 
         full = 2 * fr / (1 + fr)  # FRC two independent full-size data sets would show
         curves[name] = (fr, full)
         f_half, f_full = crossing(freq, fr, threshold), crossing(freq, full, threshold)
-        summary['channels'][name] = dict(cutoff=float(cut[c]), f_half=f_half, f_full=f_full,
+        summary['channels'][name] = dict(cutoff=float(cut[c]), cutoff_max=float(cut_max[c]),
+                                         f_half=f_half, f_full=f_full,
                                          f_half_over_cutoff=f_half / cut[c], f_full_over_cutoff=f_full / cut[c])
-        log(f'{name}: FRC = {threshold:.3f} at {f_half:.3f} cycles/px ({f_half / cut[c]:.2f} D/lambda) for the halves, '
-            f'{f_full:.3f} cycles/px ({f_full / cut[c]:.2f} D/lambda) expected for all frames')
+        extra_cut = f', c(lambda_min)={cut_max[c]:.3f}' if abs(cut_max[c] - cut[c]) > 1e-6 else ''
+        log(f'{name}: FRC = {threshold:.3f} at {f_half:.3f} cycles/px ({f_half / cut[c]:.2f} c_eff{extra_cut}) '
+            f'for the halves, {f_full:.3f} cycles/px ({f_full / cut[c]:.2f} c_eff) expected for all frames')
 
     with open(out_dir / 'frc.csv', 'w', newline='') as fh:
         wr = csv.writer(fh)
@@ -98,27 +101,33 @@ def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 
             wr.writerow([f'{freq[i]:.5f}', int(n[i])] + [f'{curves[nm][k][i]:.5f}' for nm in names for k in (0, 1)])
     (out_dir / 'frc.json').write_text(json.dumps(summary, indent=1))
     if plot:
-        _plot(out_dir / 'frc.png', freq, curves, cut, names, threshold)
+        _plot(out_dir / 'frc.png', freq, curves, cut, names, threshold, cut_max=cut_max)
     return summary
 
 
-def _plot(path, freq, curves, cut, names, threshold):
+def _plot(path, freq, curves, cut, names, threshold, cut_max=None):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
 
     colors = {'R': 'tab:red', 'G': 'tab:green', 'B': 'tab:blue', 'mono': 'k'}
     fig, ax = plt.subplots(figsize=(7, 4.5), constrained_layout=True)
+    has_broadband = False
     for c, nm in enumerate(names):
         col = colors.get(nm, None)
         ax.plot(freq, curves[nm][0], color=col, lw=1.5, label=f'{nm}: even vs odd halves')
         ax.plot(freq, curves[nm][1], color=col, lw=1, ls='--', label=f'{nm}: expected, all frames')
         ax.axvline(cut[c], color=col, lw=0.8, ls=':')
+        if cut_max is not None and abs(cut_max[c] - cut[c]) > 1e-6:
+            ax.axvline(cut_max[c], color=col, lw=0.8, ls='-.', alpha=0.7)
+            has_broadband = True
     ax.axhline(threshold, color='0.5', lw=0.8)
     ax.text(0.005, threshold + 0.02, f'{threshold:.3f}', color='0.4', fontsize=8)
     ax.set_xlim(0, 0.5)
     ax.set_ylim(-0.1, 1.02)
-    ax.set_xlabel('spatial frequency [cycles/px]  (dotted: diffraction cutoff D/λ per channel)')
+    cutoff_note = ('dotted: c_eff, dash-dot: c(λ_min)' if has_broadband
+                   else 'dotted: diffraction cutoff D/λ per channel')
+    ax.set_xlabel(f'spatial frequency [cycles/px]  ({cutoff_note})')
     ax.set_ylabel('Fourier ring correlation')
     ax.legend(fontsize=8, ncol=2 if len(names) > 1 else 1)
     fig.savefig(path, dpi=130)
