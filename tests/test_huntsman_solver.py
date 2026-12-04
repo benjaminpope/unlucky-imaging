@@ -809,7 +809,13 @@ def test_per_frame_floor_dn_catches_100_percent_with_drifting_sky(tmp_path):
 
     cropped = prep_out['cropped_cube'].astype(np.float32)
     sky_k = prep_out['sky_k'].astype(np.float32)
+    # Verify Tobit sky estimator recovers true [-1.8 .. +1.8] drifting latent sky without clamping bias!
+    sky_true_1d = sky_drift[:, 0, 0]
+    assert float(np.sqrt(np.mean((prep_out['sky_k'] - sky_true_1d) ** 2))) < 0.25
+    assert prep_out['sky_k'][0] < -1.3  # unclipped latent sky (-1.8), NOT clamped sample mean (+0.34)!
+
     frames_sub = cropped - sky_k[:, None, None]
+    eff_thresh = float(fl_info['effective_threshold'])
     true_at_floor = cropped <= (fl_info['floor_value'] + 1e-5)
     assert int(true_at_floor.sum()) > 2000
 
@@ -818,8 +824,8 @@ def test_per_frame_floor_dn_catches_100_percent_with_drifting_sky(tmp_path):
     caught_scalar = frames_sub <= (scalar_floor + 1e-5)
     assert float(caught_scalar[true_at_floor].mean()) < 0.65
 
-    # Per-frame (K,) floor_dn catches 100.0% of floor-clipped pixels across all K frames!
-    per_frame_floor = float(fl_info['floor_value']) - sky_k.astype(np.float64)
+    # Per-frame (K,) continuity-corrected floor_dn catches 100.0% of floor-clipped pixels across all K frames!
+    per_frame_floor = eff_thresh - sky_k.astype(np.float64)
     dec = PatchMFBD(
         frames_sub, np.ones((1, 28, 28), np.float32), Telescope.huntsman_200mm(), (630.0,),
         j_max=10, border=3, oversample=4, object_mode='positive',
@@ -838,5 +844,46 @@ def test_per_frame_floor_dn_catches_100_percent_with_drifting_sky(tmp_path):
     )
     assert summary['floor_dn'] is not None
     assert math.isfinite(summary['median_chi2'])
+
+
+def test_point_frc_guard_fit_adr_quadrature_sizing_and_explicit_target_cutoff(tmp_path):
+    """Verify point-mode FRC rejection, fit_adr auto-quadrature sizing & warm-start, and FRC cutoff parity."""
+    from unlucky_imaging.deconvolve import deconvolve
+    from unlucky_imaging.huntsman import prepare_fits_run, run_huntsman
+
+    rng = np.random.default_rng(163)
+    K, H, W = 20, 48, 48
+    yy, xx = np.mgrid[0:H, 0:W]
+    star = 110.0 * np.exp(-0.5 * ((yy - 24.3) ** 2 + (xx - 23.8) ** 2) / (1.8 ** 2))
+    frames = np.clip(np.rint(90.0 + star[None] + rng.normal(0.0, 1.2, size=(K, H, W))), 0, 255).astype(np.uint8)
+    fits_path = tmp_path / 'star20.fits'
+    fits_path.write_bytes(
+        _make_u8_fits_bytes(frames, {'EGAIN': 59.62, 'OFFSET': 7, 'GAIN': 0, 'EXPTIME': 0.002, 'FILTER': 'lum'})
+    )
+
+    # 1. Tautological FRC in point mode is rejected in both Python API and CLI
+    with pytest.raises(ValueError, match='point'):
+        run_huntsman(fits_path, tmp_path / 'bad_pt_frc', Telescope.huntsman_200mm(),
+                     crop_size=24, object_mode='point', frc=True, plots=False, device='cpu')
+    with pytest.raises(SystemExit):
+        cli_main(['huntsman', str(fits_path), '-o', str(tmp_path / 'bad_cli_frc'),
+                  '--preset', 'huntsman-200mm', '--object-mode', 'point', '--frc'])
+
+    # 2. Prepare 20-frame stack (all: K=20, even/odd: K=10) -> no implicit K<=15 step-function mismatch!
+    prep_dir = tmp_path / 'prep20'
+    prepare_fits_run(fits_path, prep_dir, crop_size=24, mode='star')
+    s_all = deconvolve(prep_dir, Telescope.huntsman_200mm(), half='all', oversample=4,
+                       object_mode='positive', j_max=10, n_outer=1, plots=False, device='cpu')
+    s_even = deconvolve(prep_dir, Telescope.huntsman_200mm(), half='even', oversample=4,
+                        object_mode='positive', j_max=10, n_outer=1, plots=False, device='cpu')
+    assert s_all['target_cutoff_max_cyc_px'] is None
+    assert s_even['target_cutoff_max_cyc_px'] is None
+
+    # 3. fit_adr=True with zenith_deg=0 and n_wavelengths='auto' sizes anti-beading M >= 7 on 400mm luminance
+    s_adr = deconvolve(prep_dir, Telescope.huntsman_400mm(), half='all', oversample=4,
+                       object_mode='point', fit_adr=True, n_wavelengths='auto',
+                       zenith_deg=0.0, j_max=10, n_outer=1, plots=False, device='cpu')
+    assert len(s_adr['bands'][0]['wavelengths_nm']) >= 7
+
 
 

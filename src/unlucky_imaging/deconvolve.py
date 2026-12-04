@@ -227,7 +227,7 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     if floor_dn is None:
         fl_info = huntsman_meta.get('floor_clipping') if huntsman_meta is not None else None
         if isinstance(fl_info, dict) and fl_info.get('is_clipped'):
-            f_val = float(fl_info['floor_value'])
+            f_val = float(fl_info.get('effective_threshold', fl_info['floor_value']))
             if sky_k_sel is not None:
                 eff_floor = f_val - sky_k_sel.astype(np.float64)
             else:
@@ -258,10 +258,11 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
         mean = mean - sky_map
     fill = bilinear_demosaic(mean, pattern).numpy() if bayer else mean[None]
 
-    adr_vec = (None if fit_adr else
-               _resolve_adr_vector(adr, bayer, fill, pilot_bands, telescope.pixel_scale_arcsec,
-                                   z_deg, dispersion_deg, pressure_hpa, temp_c))
-    z_eff = min(math.degrees(math.atan(math.hypot(*adr_vec))), 88.99) if adr_vec is not None else (z_deg if fit_adr else 0.0)
+    adr_vec = _resolve_adr_vector(adr, bayer, fill, pilot_bands, telescope.pixel_scale_arcsec,
+                                  z_deg, dispersion_deg, pressure_hpa, temp_c)
+    z_eff = min(math.degrees(math.atan(math.hypot(*adr_vec))), 88.99) if adr_vec is not None else z_deg
+    if fit_adr and n_wavelengths == 'auto':
+        z_eff = max(z_eff, 60.0)
     bands = (pilot_bands if z_eff == 0.0 else
              resolve_bandpass(bandpass=bandpass, wavelengths_nm=wavelengths_nm, camera=meta['camera'],
                               n_wavelengths=n_wavelengths, sed=sed, aperture_mm=telescope.aperture_mm,
@@ -276,11 +277,7 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
         raise ValueError(f'diffraction cutoff {max(cut_max):.2f} cycles/px >= {s_eff}.0: the pixel scale is too coarse '
                          'for this aperture and wavelength (pass oversample="auto" or check telescope parameters)')
 
-    # Sparse-burst boxcar MTF null guard (rule C4)
-    if target_cutoff_max_cyc_px is None and s_eff > 1 and K <= 15 and max(cut_max) >= 1.0:
-        eff_target_cap: float | None = 0.90
-    else:
-        eff_target_cap = float(target_cutoff_max_cyc_px) if target_cutoff_max_cyc_px is not None else None
+    eff_target_cap = float(target_cutoff_max_cyc_px) if target_cutoff_max_cyc_px is not None else None
 
     log(f'{K} frames ({half}), {H}x{W} px (oversample s={s_eff}), {meta["camera"]}'
         f'{" " + pattern if bayer else ""}, mode={object_mode}, device {device}')
@@ -396,7 +393,9 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
 
         frames_t = torch.as_tensor(frames)
         reg_img = bilinear_demosaic(frames_t, pattern).mean(-3) if bayer else frames_t
-        if prep_res_shifts is not None and float(reg_img.mean(0).max()) < 3.0 * float(np.mean(np.sqrt(rvar))):
+        sig_bg = (float(np.median(sig_patch)) if sig_patch is not None
+                  else float(np.mean(np.sqrt(rvar))))
+        if prep_res_shifts is not None and float(reg_img.mean(0).max()) < 5.0 * sig_bg / math.sqrt(max(K, 1)):
             init = torch.as_tensor(prep_res_shifts, dtype=torch.float32)
         else:
             init = estimate_shifts(reg_img, reg_img.mean(0))
@@ -410,10 +409,7 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
             r0_mm=r0_mm, lam_static=lam_static, lam_temporal=lam_temporal,
             target_cutoff_max_cyc_px=eff_target_cap, fit_adr=fit_adr,
         )
-        if object_mode == 'point':
-            dec.shifts = init.to(dec.device)
-        else:
-            dec.shifts = (init - init.mean(0)).to(dec.device)
+        dec.shifts = (init - init.mean(0)).to(dec.device)
 
         hist = dec.run(n_outer=n_outer, cg_iter=cg_iter, mu=mu, shift_only_outer=shift_only_outer,
                        tv_weight=tv_weight)
@@ -439,11 +435,15 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
                 alpha=dec.alpha.detach().cpu().numpy(),
                 b=dec.b.detach().cpu().numpy(),
             ))
-            if params['r0_estimate'] is None and any(5 <= j <= 10 for j in dec.js):
-                try:
-                    params['r0_estimate'] = dec.estimate_r0()
-                except ValueError:
-                    pass
+            if params['r0_estimate'] is None:
+                cal_cols = [i for i, j in enumerate(dec.js) if 5 <= j <= 10]
+                if cal_cols:
+                    dyn_arr = (dec.modes_dynamic if r0_mm is not None
+                               else (dec.modes - dec.modes.mean(dim=0, keepdim=True))).detach().cpu().to(torch.float64).numpy()
+                    if not np.all(np.isfinite(dyn_arr)):
+                        raise ValueError('fitted dynamic Zernike modes contain non-finite values')
+                    if float(np.sum(np.var(dyn_arr[:, cal_cols], axis=0, ddof=1))) > 0.0:
+                        params['r0_estimate'] = dec.estimate_r0()
 
         diag['chi2_history'].append(hist)
         diag['patch_yx'].append((y, x))

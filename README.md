@@ -299,6 +299,7 @@ diffraction cutoff marked.
 | `--r0-mm` | off | Fried parameter $r_0$ (mm) activating Cholesky-whitened Noll (1976) static + dynamic wavefront priors (`--lam-static`, `--lam-temporal`) |
 | `--fit-photometry` | off | per-frame throughput $\alpha_k$ ($\langle\alpha\rangle = 1$) and sky offset $b_k$ via centred `float64` WLS |
 | `--floor-dn` | off | sky-subtracted floor threshold activating the left-censored Tobit negative log-likelihood |
+| `--target-cutoff-max` | off | optional upper spatial-frequency cap (cycles per native pixel) on the ideal target OTF |
 | `--block-size` | `1` (`25` in `huntsman`) | contiguous frame block size for speckle-decorrelated even/odd FRC splits |
 | `--preset` | off (`huntsman-200mm` in `huntsman`) | Huntsman Canon telephoto + ASI183MM presets (`huntsman-400mm`, `huntsman-200mm`, `huntsman-70mm`) |
 | `--target-aperture` | your aperture | see "The output image" |

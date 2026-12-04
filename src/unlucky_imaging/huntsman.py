@@ -194,6 +194,42 @@ def _asi183_read_noise(gain_setting: float) -> float:
     return float(np.interp(g, _ASI183_GAIN_SETTINGS, _ASI183_READ_NOISE_E))
 
 
+def infer_quantization_step(cube: np.ndarray, n_sample: int = 16) -> float:
+    """Infer the ADC quantization step from sample frames via GCD of positive integer values.
+
+    8-bit `MONO8` and unshifted 12-bit-in-16-bit files yield `1.0`; standard SharpCap `MONO16`/`RAW16`
+    files (12-bit ADC values left-shifted by 4 bits) yield `16.0`; floating-point cubes yield `0.0`.
+    """
+    arr = np.asarray(cube)
+    if not np.issubdtype(arr.dtype, np.integer):
+        return 0.0
+    if arr.ndim >= 3 and arr.shape[0] > n_sample:
+        idx = np.unique(np.linspace(0, arr.shape[0] - 1, n_sample).astype(int))
+        sub = arr[idx]
+    else:
+        sub = arr
+    vals = np.unique(sub.astype(np.int64))
+    pos = vals[vals > 0]
+    if len(pos) >= 4:
+        return float(int(np.gcd.reduce(pos)))
+    if arr.dtype.itemsize >= 2 and pos.size > 0 and int(pos.max()) > 4095 and bool(np.all((pos % 16) == 0)):
+        return 16.0
+    return 1.0
+
+
+def _inv_mills_np(z: np.ndarray) -> np.ndarray:
+    """Numerically stable inverse Mills ratio phi(z) / Phi(z) in float64."""
+    z_arr = np.asarray(z, dtype=np.float64)
+    out = np.empty_like(z_arr)
+    hi = z_arr >= -10.0
+    zh = z_arr[hi]
+    out[hi] = np.exp(-0.5 * zh * zh - 0.5 * math.log(2.0 * math.pi) - special.log_ndtr(zh))
+    zl = z_arr[~hi]
+    inv = -1.0 / zl
+    out[~hi] = -zl + inv * (1.0 - 2.0 * (inv ** 2) * (1.0 - 5.0 * (inv ** 2)))
+    return out
+
+
 def asi183_noise_model(
     header: Mapping[str, Any] | None = None,
     *,
@@ -202,17 +238,18 @@ def asi183_noise_model(
     egain: float | None = None,
     offset_adu: float | None = None,
     read_noise_e: float | None = None,
-    quantization_step: float = 1.0,
+    quantization_step: float | None = None,
     saturation_adu: float | None = None,
-    mono16_shifted: bool = False,
+    mono16_shifted: bool | None = None,
+    camera_settings: Mapping[str, Any] | None = None,
+    cube_max: float | None = None,
 ) -> ASI183NoiseModel:
     """Build a first-principles ZWO ASI183MM Pro noise model from a FITS header or camera settings.
 
     When `header` contains `EGAIN` (electrons per ADU at the true recorded bit depth, as written
     by SharpCap v4+), that calibrated value is used directly. Otherwise `egain` is derived from the
     ASI183MM gain curve (`RAW8` right-shifts the 12-bit ADC by 4 bits, multiplying `egain` by 16;
-    set `mono16_shifted=True` for ZWO `RAW16` left-shifted 12-bit containers without an `EGAIN`
-    card).
+    `RAW16` left-shifted 12-bit containers divide `egain` by 16 and have `quantization_step=16.0`).
 
     Returns an `ASI183NoiseModel` with:
       - `gain_dn_per_e = 1.0 / egain`
@@ -227,13 +264,23 @@ def asi183_noise_model(
 
     hdr_gain = _header_get_ci(header, 'GAIN')
     if gain_setting is None:
-        gain_setting = float(hdr_gain) if hdr_gain is not None else 0.0
+        if hdr_gain is not None:
+            gain_setting = float(hdr_gain)
+        elif camera_settings is not None and camera_settings.get('gain') is not None:
+            gain_setting = float(camera_settings['gain'])
+        else:
+            gain_setting = 0.0
     else:
         gain_setting = float(gain_setting)
 
     hdr_offset = _header_get_ci(header, 'OFFSET', 'BLKLEVEL')
     if offset_adu is None:
-        offset_adu = float(hdr_offset) if hdr_offset is not None else 0.0
+        if hdr_offset is not None:
+            offset_adu = float(hdr_offset)
+        elif camera_settings is not None and camera_settings.get('offset') is not None:
+            offset_adu = float(camera_settings['offset'])
+        else:
+            offset_adu = 0.0
     else:
         offset_adu = float(offset_adu)
 
@@ -245,22 +292,37 @@ def asi183_noise_model(
     if read_noise_e < 0:
         raise ValueError(f'read_noise_e must be non-negative, got {read_noise_e}')
 
-    qstep = float(quantization_step)
+    hdr_egain = _header_get_ci(header, 'EGAIN')
+    egain12 = _asi183_egain12(gain_setting)
+    if mono16_shifted is not None:
+        shifted16 = bool(mono16_shifted)
+    elif bit_depth == 16:
+        if quantization_step is not None and float(quantization_step) >= 16.0:
+            shifted16 = True
+        elif hdr_egain is not None and float(hdr_egain) > 0:
+            shifted16 = float(hdr_egain) < 0.35 * egain12
+        else:
+            shifted16 = False
+    else:
+        shifted16 = False
+
+    if quantization_step is None:
+        qstep = 16.0 if (bit_depth == 16 and shifted16) else 1.0
+    else:
+        qstep = float(quantization_step)
     if qstep < 0:
         raise ValueError(f'quantization_step must be non-negative, got {qstep}')
 
     if egain is None:
-        hdr_egain = _header_get_ci(header, 'EGAIN')
         if hdr_egain is not None and float(hdr_egain) > 0:
             egain = float(hdr_egain)
         else:
-            egain12 = _asi183_egain12(gain_setting)
             if bit_depth == 8:
                 egain = egain12 * 16.0
             elif bit_depth == 12:
                 egain = egain12
             elif bit_depth == 16:
-                egain = egain12 / 16.0 if mono16_shifted else egain12
+                egain = egain12 / 16.0 if shifted16 else egain12
             else:
                 raise ValueError(f'Cannot infer egain for bit_depth={bit_depth}; pass egain explicitly')
     else:
@@ -274,7 +336,8 @@ def asi183_noise_model(
         elif bit_depth == 12:
             saturation_adu = 4094.0
         elif bit_depth == 16:
-            saturation_adu = 65500.0
+            uses_full_u16 = shifted16 or (cube_max is not None and float(cube_max) > 4095.0)
+            saturation_adu = 65504.0 if uses_full_u16 else 4094.0
         else:
             saturation_adu = float((1 << bit_depth) - 2)
     else:
@@ -304,11 +367,14 @@ def estimate_sky_annulus(
     r_outer: float | None = None,
     border: int = 16,
     method: str = 'mean',
+    floor_info: Mapping[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Estimate the per-frame sky pedestal `sky_k` from an annulus far from the target.
 
     Using the sample mean (`method='mean'`, default) or sigma-clipped mean (`'clipped_mean'`)
-    avoids the +/-0.5 ADU quantization bias of integer medians on 8-bit `MONO8` frames.
+    avoids the +/-0.5 ADU quantization bias of integer medians on 8-bit `MONO8` frames. When genuine
+    left-censoring (floor clamping) is detected (`floor_info['is_clipped']`), `method='mean'`
+    evaluates the exact 1-D Tobit EM latent sky estimator so clamped pixels never bias `sky_k` high.
 
     Returns `(sky_k, sky_mask)` where `sky_k` has shape `(K,)` (`float64`) and `sky_mask` is a
     `(H, W)` boolean mask.
@@ -349,7 +415,29 @@ def estimate_sky_annulus(
 
     vals = arr[:, sky_mask]
     if method == 'mean':
-        sky_k = vals.mean(axis=1, dtype=np.float64)
+        fl = detect_floor_clipping(cube, border=border) if floor_info is None else floor_info
+        if fl.get('is_clipped') and float(fl.get('estimated_sigma_true', 0.0)) > 0.0:
+            f_val = float(fl['floor_value'])
+            c_thresh = float(fl.get('effective_threshold', f_val))
+            sig_est = float(fl['estimated_sigma_true'])
+            is_int = np.issubdtype(np.asarray(cube).dtype, np.integer)
+            qstep = infer_quantization_step(cube) if is_int else 0.0
+            cens_tol = 0.49 * qstep if is_int else 1e-5
+            is_cens = vals <= (f_val + cens_tol)
+            p_k = np.mean(is_cens, axis=1)
+            p_clip = np.clip(p_k, 1e-4, 1.0 - 1e-4)
+            raw_mean = vals.mean(axis=1, dtype=np.float64)
+            mu = np.where(p_k > 0.02, c_thresh - special.ndtri(p_clip) * sig_est, raw_mean)
+            uncens_sum = np.sum(np.where(is_cens, 0.0, vals), axis=1)
+            n_pix = float(vals.shape[1])
+            for _ in range(8):
+                z0 = (c_thresh - mu) / max(sig_est, 1e-9)
+                y_cens_mean = mu - sig_est * _inv_mills_np(z0)
+                mu_em = p_k * y_cens_mean + uncens_sum / n_pix
+                mu = np.where(p_k > 0.02, mu_em, raw_mean)
+            sky_k = mu
+        else:
+            sky_k = vals.mean(axis=1, dtype=np.float64)
     elif method == 'median':
         sky_k = np.median(vals, axis=1).astype(np.float64)
     elif method == 'clipped_mean':
@@ -484,7 +572,10 @@ def detect_floor_clipping(
     Mills ratio identity:
         E[X - c | X > c] = sigma * (phi(z0) / (1 - p) - z0),   z0 = Phi^{-1}(p).
     """
-    arr = np.asarray(cube, dtype=np.float64)
+    raw = np.asarray(cube)
+    is_int = np.issubdtype(raw.dtype, np.integer)
+    qstep = infer_quantization_step(raw) if is_int else 0.0
+    arr = raw.astype(np.float64)
     if arr.ndim == 2:
         arr = arr[None]
     elif arr.ndim != 3:
@@ -494,30 +585,59 @@ def detect_floor_clipping(
 
     bmask = np.ones((H, W), dtype=bool)
     bmask[b:H - b, b:W - b] = False
-    border_vals = arr[:, bmask].ravel()
+    border_2d = arr[:, bmask]
+    border_vals = border_2d.ravel()
 
     floor_value = float(np.min(border_vals))
-    at_floor = border_vals <= (floor_value + float(tol))
+    cens_tol = 0.49 * qstep if is_int else float(tol)
+    at_floor_2d = border_2d <= (floor_value + cens_tol)
+    at_floor = at_floor_2d.ravel()
     floor_fraction = float(np.mean(at_floor))
     raw_std = float(np.std(border_vals))
-    is_clipped = bool(floor_fraction >= float(frac_threshold))
+    c_thresh = (floor_value + 0.5 * qstep) if is_int else floor_value
+    above = border_vals[~at_floor]
+
+    if is_int:
+        # Distinguish genuine floor clamping from coarse ADC quantization around offset_adu:
+        # unclipped low-noise MONO8 night/narrowband frames cluster within 1-2 quantization steps.
+        q995 = float(np.percentile(border_vals, 99.5))
+        tail_steps = (q995 - floor_value) / max(qstep, 1.0)
+        distinct_above = int(np.unique(above).size) if above.size > 0 else 0
+        has_tail_evidence = (tail_steps >= 3.0 and distinct_above >= 2) or (floor_value == 0.0 and tail_steps >= 2.0)
+        is_clipped = bool(floor_fraction >= float(frac_threshold) and has_tail_evidence)
+    else:
+        is_clipped = bool(floor_fraction >= float(frac_threshold))
 
     est_sigma = raw_std
-    if is_clipped and 0.0 < floor_fraction < 1.0:
-        above = border_vals[~at_floor]
-        if above.size >= 10:
+    if is_clipped and 0.0 < floor_fraction < 1.0 and above.size >= 10:
+        frame_sigmas: list[float] = []
+        for k in range(border_2d.shape[0]):
+            ab_k = border_2d[k, ~at_floor_2d[k]]
+            pk = float(np.mean(at_floor_2d[k]))
+            if ab_k.size >= 8 and 1e-5 < pk < 1.0 - 1e-5:
+                zk = float(special.ndtri(pk))
+                phik = math.exp(-0.5 * zk * zk) / math.sqrt(2.0 * math.pi)
+                mm_k = phik / (1.0 - pk) - zk
+                ex_k = float(np.mean(ab_k - c_thresh))
+                if mm_k > 1e-9 and ex_k > 0.0:
+                    frame_sigmas.append(ex_k / mm_k)
+        if frame_sigmas:
+            est_sigma = float(np.median(frame_sigmas))
+        else:
             p = float(np.clip(floor_fraction, 1e-6, 1.0 - 1e-6))
             z0 = float(special.ndtri(p))
             phi_z0 = math.exp(-0.5 * z0 * z0) / math.sqrt(2.0 * math.pi)
             mills_minus_z0 = phi_z0 / (1.0 - p) - z0
             if mills_minus_z0 > 1e-9:
-                excess_mean = float(np.mean(above - floor_value))
-                est_sigma = max(excess_mean / mills_minus_z0, raw_std)
+                excess_mean = float(np.mean(above - c_thresh))
+                if excess_mean > 0.0:
+                    est_sigma = max(excess_mean / mills_minus_z0, raw_std)
 
     crush_ratio = float((est_sigma / max(raw_std, 1e-12)) ** 2) if (is_clipped and raw_std > 0) else 1.0
     return {
         'is_clipped': is_clipped,
         'floor_value': floor_value,
+        'effective_threshold': float(c_thresh),
         'floor_fraction': floor_fraction,
         'raw_border_std': raw_std,
         'estimated_sigma_true': float(est_sigma),
@@ -982,7 +1102,13 @@ def load_fits_run(
         filter_raw = str(cam_settings['filter_raw'])
     filter_name = normalize_filter_name(filter_raw)
 
-    noise_model = asi183_noise_model(header0)
+    qstep_run = infer_quantization_step(cube) if np.issubdtype(cube.dtype, np.integer) else 1.0
+    noise_model = asi183_noise_model(
+        header0,
+        quantization_step=qstep_run,
+        camera_settings=cam_settings,
+        cube_max=float(np.max(cube)),
+    )
 
     return FITSRun(
         cube=cube,
@@ -1036,6 +1162,7 @@ def track_and_crop_cube(
     mode: str = 'star',
     *,
     header: Mapping[str, Any] | None = None,
+    camera_settings: Mapping[str, Any] | None = None,
     egain: float | None = None,
     offset_adu: float | None = None,
     read_noise_e: float | None = None,
@@ -1095,19 +1222,23 @@ def track_and_crop_cube(
         raise ValueError(f'crop_size {(crop_h, crop_w)} must fit inside frame {(H, W)}')
 
     inferred_bits = 8 if raw.dtype == np.uint8 else 16
+    qstep_inferred = infer_quantization_step(raw) if np.issubdtype(raw.dtype, np.integer) else 1.0
     nm = asi183_noise_model(
         header,
         bit_depth=None if (header and _header_get_ci(header, 'BITPIX') is not None) else inferred_bits,
         egain=egain,
         offset_adu=offset_adu,
         read_noise_e=read_noise_e,
+        quantization_step=qstep_inferred,
         saturation_adu=saturation_adu,
+        camera_settings=camera_settings,
+        cube_max=float(np.max(raw)),
     )
 
-    sky_k, sky_mask = estimate_sky_annulus(raw, border=border, method='mean')
+    floor_info = detect_floor_clipping(raw, border=border)
+    sky_k, sky_mask = estimate_sky_annulus(raw, border=border, method='mean', floor_info=floor_info)
     emp_sky_var = empirical_sky_variance(raw, sky_mask) if K >= 2 else None
     pred_sky_var = float(nm.sky_variance_dn2(float(np.mean(sky_k))))
-    floor_info = detect_floor_clipping(raw, border=border)
 
     yy, xx = np.mgrid[0:H, 0:W]
     centroids = np.empty((K, 2), dtype=np.float64)
@@ -1258,6 +1389,7 @@ def prepare_fits_run(
         crop_size=crop_size,
         mode=mode,
         header=run.header,
+        camera_settings=run.camera_settings,
         read_noise_e=read_noise_e,
         saturation_adu=saturation_adu,
         sat_dilate=sat_dilate,
@@ -1267,10 +1399,14 @@ def prepare_fits_run(
     )
 
     K, crop_h, crop_w = cropped.shape
+    qstep_prep = infer_quantization_step(run.cube) if np.issubdtype(run.cube.dtype, np.integer) else 1.0
     nm = asi183_noise_model(
         run.header,
         read_noise_e=read_noise_e,
+        quantization_step=qstep_prep,
         saturation_adu=saturation_adu,
+        camera_settings=run.camera_settings,
+        cube_max=float(np.max(run.cube)),
     )
     sky_mean = float(np.mean(sky_k))
     # `deconvolve.py` uses `variance = gain * max(signal - sky, 0) + read_variance`, so passing
@@ -1462,6 +1598,7 @@ def run_huntsman(
     lam_temporal: float = 0.0,
     fit_photometry: bool = False,
     floor_dn: float | None = None,
+    target_cutoff_max_cyc_px: float | None = None,
     tv_weight: float = 0.0,
     fit_adr: bool = False,
     patch: int | None = None,
@@ -1483,6 +1620,13 @@ def run_huntsman(
     """End-to-end Huntsman FITS / `.zip` preparation, super-resolved MFBD, and optional block-FRC."""
     from .deconvolve import deconvolve
     from .frc import compare_halves
+
+    if frc and object_mode == 'point':
+        raise ValueError(
+            "frc=True cannot be used with object_mode='point' because a frozen delta-impulse prior "
+            "fixes the spatial spectrum a priori; use object_mode='positive' or 'unconstrained' "
+            "to measure empirical spatial-frequency recovery via FRC"
+        )
 
     tel = telescope if telescope is not None else resolve_huntsman_preset(preset, f_number=f_number)
     wd = Path(workdir)
@@ -1535,6 +1679,7 @@ def run_huntsman(
         lam_temporal=lam_temporal,
         fit_photometry=fit_photometry,
         floor_dn=floor_dn,
+        target_cutoff_max_cyc_px=target_cutoff_max_cyc_px,
         tv_weight=tv_weight,
         fit_adr=fit_adr,
         block_size=block_size,
@@ -1545,12 +1690,11 @@ def run_huntsman(
         for half_name in ('even', 'odd'):
             log(f'--- {half_name} frames (block_size={block_size}) ---')
             deconvolve(wd, half=half_name, **deconv_kw)
-        frc_key = 'target' if object_mode == 'point' else 'object'
         frc_summary = compare_halves(
             wd / f'mfbd{tag}_even.npz',
             wd / f'mfbd{tag}_odd.npz',
             out_dir=wd,
-            key=frc_key,
+            key='object',
             plot=plots,
             log=log,
         )
@@ -1573,6 +1717,7 @@ __all__ = [
     'huntsman_70mm',
     'huntsman_200mm',
     'huntsman_400mm',
+    'infer_quantization_step',
     'is_fits_capture',
     'load_fits_run',
     'normalize_filter_name',

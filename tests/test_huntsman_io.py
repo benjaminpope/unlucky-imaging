@@ -163,15 +163,27 @@ def test_asi183_noise_model_exact_formulas():
     expected_sky_var = (sky - 7.0) / 59.62 + (3.0 / 59.62) ** 2 + (1.0 / 12.0)
     assert nm8.sky_variance_dn2(sky) == pytest.approx(expected_sky_var, rel=1e-12)
 
-    # Arbitrary gain MONO16 using BLKLEVEL fallback
+    # Unshifted 12-bit-in-16-bit container using BLKLEVEL fallback (EGAIN=1.0 == egain12 at Gain 111)
     hdr16 = {'BITPIX': 16, 'GAIN': 111, 'BLKLEVEL': 50, 'EGAIN': 1.0}
     nm16 = asi183_noise_model(hdr16)
     assert nm16.bit_depth == 16
     assert nm16.offset_adu == pytest.approx(50.0)
     assert nm16.read_noise_e == pytest.approx(2.0)
     assert nm16.gain_dn_per_e == pytest.approx(1.0)
+    assert nm16.quantization_step == pytest.approx(1.0)
     assert nm16.read_variance_dn2 == pytest.approx(2.0 ** 2 + 1.0 / 12.0, rel=1e-12)
-    assert nm16.saturation_adu == pytest.approx(65500.0)
+    assert nm16.saturation_adu == pytest.approx(4094.0)
+
+    # Standard SharpCap left-shifted RAW16 (4-bit left shift: qstep=16, egain=egain12/16, sat=65504)
+    nm16_sh = asi183_noise_model(
+        {'BITPIX': 16}, mono16_shifted=True, camera_settings={'gain': 111.0, 'offset': 800.0}
+    )
+    assert nm16_sh.gain_setting == pytest.approx(111.0)
+    assert nm16_sh.offset_adu == pytest.approx(800.0)
+    assert nm16_sh.egain == pytest.approx(1.0 / 16.0)
+    assert nm16_sh.quantization_step == pytest.approx(16.0)
+    assert nm16_sh.read_variance_dn2 == pytest.approx((2.0 * 16.0) ** 2 + (16.0 ** 2) / 12.0, rel=1e-12)
+    assert nm16_sh.saturation_adu == pytest.approx(65504.0)
 
     # Datasheet fallback without EGAIN card
     nm_ds8 = asi183_noise_model(gain_setting=0, bit_depth=8)
@@ -254,6 +266,13 @@ def test_detect_floor_clipping_unclipped_vs_tobit_censored():
     res_clean = detect_floor_clipping(clean, border=12)
     assert res_clean['is_clipped'] is False
     assert res_clean['floor_fraction'] < 0.05
+
+    # Unclipped night-sky / narrowband MONO8 around OFFSET = 7 (sky < 5 e-, coarse integer ADC bins)
+    for egain_test, rn_test in ((59.62, 3.0), (16.0, 2.0)):
+        elec_dark = rng.poisson(2.5, size=(40, 64, 64)) + rng.normal(0.0, rn_test, size=(40, 64, 64))
+        night_u8 = np.clip(np.rint(7.0 + elec_dark / egain_test), 0, 255).astype(np.uint8)
+        res_night = detect_floor_clipping(night_u8, border=12)
+        assert res_night['is_clipped'] is False
 
     # Floor-clipped video cube: sky mean = -1.8 * sigma -> ~96.4% pixels clamped to floor = 3.0
     sigma_true = 2.5
@@ -384,7 +403,20 @@ def test_load_fits_run_directory_cube_and_zip_stream(tmp_path):
     assert cube_run.fps == pytest.approx(250.0)
     assert cube_run.filter_name == 'sloan_r'
     assert cube_run.noise_model.egain == pytest.approx(1.0)
-    assert cube_run.noise_model.saturation_adu == pytest.approx(65500.0)
+    assert cube_run.noise_model.saturation_adu == pytest.approx(65504.0)
+
+    # 4. Left-shifted 12-bit-in-16-bit SharpCap RAW16 cube without EGAIN/GAIN/OFFSET header cards
+    sh_dir = tmp_path / 'raw16_shifted_dir'
+    sh_dir.mkdir()
+    (sh_dir / 'Cap.CameraSettings.txt').write_text('[ZWO ASI183MM Pro]\nGain=111\nBrightness=50\nExposure=2.0ms\n')
+    u12_vals = rng.integers(60, 3200, size=(6, 32, 32), dtype=np.uint16)
+    u16_shifted = (u12_vals << 4).astype(np.uint16)
+    (sh_dir / 'raw16.fits').write_bytes(_make_fits_bytes(u16_shifted, {'EXPTIME': 0.002}))
+    sh_run = load_fits_run(sh_dir / 'raw16.fits')
+    assert sh_run.noise_model.quantization_step == pytest.approx(16.0)
+    assert sh_run.noise_model.egain == pytest.approx(1.0 / 16.0)
+    assert sh_run.noise_model.offset_adu == pytest.approx(50.0)
+    assert sh_run.noise_model.saturation_adu == pytest.approx(65504.0)
 
 
 # ---------------------------------------- 5. integer-pixel tracking, zero interpolation & workdir

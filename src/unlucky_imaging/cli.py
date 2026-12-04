@@ -197,6 +197,8 @@ def _add_deconv_args(p, huntsman_defaults: bool = False):
                    help='fit per-frame throughput alpha_k (mean=1) and sky pedestal b_k via centred float64 WLS')
     g.add_argument('--floor-dn', type=float,
                    help='sky-subtracted floor threshold activating exact left-censored Tobit NLL')
+    g.add_argument('--target-cutoff-max', type=float,
+                   help='optional upper spatial-frequency cap on target_otf in cycles per native pixel')
     g.add_argument('--tv-weight', type=float, default=0.0,
                    help='isotropic Huber total-variation weight in positive ADMM mode (default: 0)')
     g.add_argument('--fit-adr', action='store_true',
@@ -249,6 +251,7 @@ def _deconv_kwargs(args):
         oversample=args.oversample, object_mode=args.object_mode,
         r0_mm=args.r0_mm, lam_static=args.lam_static, lam_temporal=args.lam_temporal,
         fit_photometry=args.fit_photometry, floor_dn=args.floor_dn,
+        target_cutoff_max_cyc_px=args.target_cutoff_max,
         tv_weight=args.tv_weight, fit_adr=args.fit_adr, block_size=args.block_size,
         n_frames=args.frames, tag=args.tag, patch=args.patch, stride=args.stride, border=args.border,
         j_max=args.jmax, n_outer=args.outer, mu=args.mu, target_aperture_mm=args.target_aperture,
@@ -290,6 +293,8 @@ def cmd_deconvolve(args):
 
 def cmd_run(args):
     from .deconvolve import deconvolve
+    if args.frc and args.object_mode == 'point':
+        sys.exit('error: --frc cannot be used with --object-mode point (frozen impulse fixes the spatial spectrum a priori; use --object-mode positive)')
     kw = _deconv_kwargs(args)  # validate telescope flags before the prep stage
     _run_prep_stage(args)
     deconvolve(args.workdir, half='all', **kw)
@@ -302,6 +307,8 @@ def cmd_huntsman(args):
         sys.exit('error: give either --wavelengths or --bandpass, not both')
     if args.fit_adr and args.object_mode != 'point':
         sys.exit('error: --fit-adr requires --object-mode point')
+    if args.frc and args.object_mode == 'point':
+        sys.exit('error: --frc cannot be used with --object-mode point (frozen impulse fixes the spatial spectrum a priori; use --object-mode positive)')
     tel = _telescope(args)
     run_huntsman(
         args.capture,
@@ -330,6 +337,7 @@ def cmd_huntsman(args):
         lam_temporal=args.lam_temporal,
         fit_photometry=args.fit_photometry,
         floor_dn=args.floor_dn,
+        target_cutoff_max_cyc_px=args.target_cutoff_max,
         tv_weight=args.tv_weight,
         fit_adr=args.fit_adr,
         patch=args.patch,
@@ -351,13 +359,17 @@ def cmd_huntsman(args):
 def _run_frc(args, kw):
     from .deconvolve import deconvolve
     from .frc import compare_halves
+    if kw.get('object_mode') == 'point':
+        raise ValueError(
+            "FRC cannot be used with object_mode='point' because a frozen delta-impulse prior "
+            "fixes the spatial spectrum a priori; use object_mode='positive' or 'unconstrained'"
+        )
     wd = pathlib.Path(args.workdir)
     for half in ('even', 'odd'):
         _log(f'--- {half} frames ---')
         deconvolve(wd, half=half, **kw)
-    frc_key = 'target' if kw.get('object_mode') == 'point' else 'object'
     compare_halves(wd / f'mfbd{args.tag}_even.npz', wd / f'mfbd{args.tag}_odd.npz',
-                   out_dir=wd, key=frc_key, log=_log)
+                   out_dir=wd, key='object', log=_log)
 
 
 def cmd_frc(args):
