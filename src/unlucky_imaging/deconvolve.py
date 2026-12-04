@@ -128,6 +128,9 @@ def estimate_bayer_adr_vector(fill, bands, pixel_scale_arcsec: float,
 def _resolve_adr_vector(adr, bayer, fill, bands, pixel_scale_arcsec, zenith_deg, dispersion_deg,
                         pressure_hpa, temp_c):
     z_deg = validate_zenith_deg(zenith_deg)
+    disp_deg = float(dispersion_deg)
+    if not math.isfinite(disp_deg):
+        raise ValueError(f'dispersion_deg must be finite, got {dispersion_deg!r}')
     if adr in ('off', None, False):
         return None
     if isinstance(adr, (tuple, list, np.ndarray)):
@@ -139,7 +142,7 @@ def _resolve_adr_vector(adr, bayer, fill, bands, pixel_scale_arcsec, zenith_deg,
     if mode == 'geometry':
         if z_deg > 0.0:
             tan_z = math.tan(math.radians(z_deg))
-            psi = math.radians(float(dispersion_deg))
+            psi = math.radians(disp_deg)
             return tan_z * math.cos(psi), tan_z * math.sin(psi)
         return None
     if mode == 'auto':
@@ -148,7 +151,7 @@ def _resolve_adr_vector(adr, bayer, fill, bands, pixel_scale_arcsec, zenith_deg,
                                              pressure_hpa=pressure_hpa, temp_c=temp_c)
         if z_deg > 0.0:
             tan_z = math.tan(math.radians(z_deg))
-            psi = math.radians(float(dispersion_deg))
+            psi = math.radians(disp_deg)
             return tan_z * math.cos(psi), tan_z * math.sin(psi)
         return None
     raise ValueError(f"adr must be 'auto', 'geometry', or 'off', got {adr!r}")
@@ -179,18 +182,14 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     bayer = meta['camera'] == 'bayer'
     pattern = meta.get('pattern') if bayer else None
     C = 3 if bayer else 1
-    bands = resolve_bandpass(bandpass=bandpass, wavelengths_nm=wavelengths_nm, camera=meta['camera'],
-                             n_wavelengths=n_wavelengths, sed=sed, aperture_mm=telescope.aperture_mm,
-                             zenith_deg=zenith_deg, pressure_hpa=pressure_hpa, temp_c=temp_c)
-    wl = np.array([b.effective_wavelength_nm for b in bands], dtype=float)
-    cut_pairs = [telescope.band_cutoff(b) for b in bands]
-    cut = [c_e for c_e, _ in cut_pairs]
-    cut_max = [c_m for _, c_m in cut_pairs]
-    if max(cut_max) >= 1.0:
-        raise ValueError(f'diffraction cutoff {max(cut_max):.2f} cycles/px >= 1: the pixel scale is too coarse '
-                         'for this aperture and wavelength (check the telescope parameters)')
+    z_deg = validate_zenith_deg(zenith_deg)
+    ciddor_refractivity(550.0, pressure_hpa=pressure_hpa, temp_c=temp_c)  # validate (P, T) upfront
     if bayer and (patch % 2 or stride % 2):
         raise ValueError('patch and stride must be even for a color camera (keeps the Bayer pattern)')
+    # Pilot z=0 band resolution validates bandpass/wavelengths_nm upfront and supplies n_bar_c on Bayer
+    pilot_bands = resolve_bandpass(bandpass=bandpass, wavelengths_nm=wavelengths_nm, camera=meta['camera'],
+                                   n_wavelengths=n_wavelengths, sed=sed, aperture_mm=telescope.aperture_mm,
+                                   zenith_deg=0.0, pressure_hpa=pressure_hpa, temp_c=temp_c)
     device = select_device(device)
 
     idx = np.arange(stack.shape[0] if n_frames is None else min(n_frames, stack.shape[0]))
@@ -215,8 +214,20 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     mean = (mean / K).astype(np.float32) - sky_map
     fill = bilinear_demosaic(mean, pattern).numpy() if bayer else mean[None]
 
-    adr_vec = _resolve_adr_vector(adr, bayer, fill, bands, telescope.pixel_scale_arcsec,
-                                  zenith_deg, dispersion_deg, pressure_hpa, temp_c)
+    adr_vec = _resolve_adr_vector(adr, bayer, fill, pilot_bands, telescope.pixel_scale_arcsec,
+                                  z_deg, dispersion_deg, pressure_hpa, temp_c)
+    z_eff = min(math.degrees(math.atan(math.hypot(*adr_vec))), 88.99) if adr_vec is not None else 0.0
+    bands = (pilot_bands if z_eff == 0.0 else
+             resolve_bandpass(bandpass=bandpass, wavelengths_nm=wavelengths_nm, camera=meta['camera'],
+                              n_wavelengths=n_wavelengths, sed=sed, aperture_mm=telescope.aperture_mm,
+                              zenith_deg=z_eff, pressure_hpa=pressure_hpa, temp_c=temp_c))
+    wl = np.array([b.effective_wavelength_nm for b in bands], dtype=float)
+    cut_pairs = [telescope.band_cutoff(b) for b in bands]
+    cut = [c_e for c_e, _ in cut_pairs]
+    cut_max = [c_m for _, c_m in cut_pairs]
+    if max(cut_max) >= 1.0:
+        raise ValueError(f'diffraction cutoff {max(cut_max):.2f} cycles/px >= 1: the pixel scale is too coarse '
+                         'for this aperture and wavelength (check the telescope parameters)')
 
     log(f'{K} frames ({half}), {H}x{W} px, {meta["camera"]}{" " + pattern if bayer else ""}, device {device}')
     m_counts = ', '.join(f'{b.name} (M={len(b.wavelengths_nm)}, eff={b.effective_wavelength_nm:.0f} nm)' for b in bands)

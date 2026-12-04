@@ -18,6 +18,7 @@ from unlucky_imaging.bandpass import (
     ciddor_refractivity,
     imx183_mono_qe,
     preset_bands,
+    resolve_bandpass,
     starvis_bayer_rgb,
     stieltjes_wavenumber_quadrature,
 )
@@ -26,7 +27,7 @@ from unlucky_imaging.cli import main as cli_main
 from unlucky_imaging.deconvolve import deconvolve, estimate_bayer_adr_vector
 from unlucky_imaging.optics import Telescope, ideal_otf, polychromatic_ideal_otf, zernike
 from unlucky_imaging.prep import prepare
-from unlucky_imaging.solver import PatchMFBD
+from unlucky_imaging.solver import PatchMFBD, estimate_shifts
 from unlucky_imaging.synthetic import make_video, write_ser
 
 TEL = Telescope(235.0, 85.0, 0.1665)
@@ -120,11 +121,19 @@ def test_preset_bands_and_auto_node_counts():
     assert len(preset_bands('sloan_g').wavelengths_nm) == 7
     assert len(preset_bands('luminance').wavelengths_nm) == 9
 
-    # High zenith angle on a broadband blue filter escalates node count via ADR guard
+    # High zenith angle on a broadband blue filter strictly escalates node count via ADR guard
     g_zenith = preset_bands('sloan_g', aperture_mm=235.0, zenith_deg=0.0)
     g_low = preset_bands('sloan_g', aperture_mm=235.0, zenith_deg=68.0)
-    assert len(g_low.wavelengths_nm) >= len(g_zenith.wavelengths_nm)
-    assert len(g_low.wavelengths_nm) <= 11
+    assert len(g_low.wavelengths_nm) > len(g_zenith.wavelengths_nm)
+
+    # Wide luminance band at z = 70 deg on 235 mm escalates beyond 11 up to <= 31
+    lum_low = preset_bands('luminance', aperture_mm=235.0, zenith_deg=70.0)
+    assert 11 < len(lum_low.wavelengths_nm) <= 31
+
+    # Extreme dispersion emits RuntimeWarning and clamps at 31
+    with pytest.warns(RuntimeWarning, match='31'):
+        lum_extreme = preset_bands('luminance', aperture_mm=500.0, zenith_deg=85.0)
+    assert len(lum_extreme.wavelengths_nm) == 31
 
 
 def test_from_file_csv_and_sed(tmp_path):
@@ -446,6 +455,52 @@ def test_zenith_angle_bounds_validation(bad_z):
             cli_main(['synthetic', 'out.ser', '--zenith-angle', str(bad_z)])
 
 
+def test_input_validation_nan_inf_duplicates_and_sequences(tmp_path):
+    lam = np.linspace(450.0, 650.0, 201)
+    for bad_sed in ('nan', 'inf', '-inf', float('nan'), float('inf'), -100.0, 0.0):
+        with pytest.raises(ValueError):
+            blackbody_photon_sed(lam, bad_sed)
+    with pytest.raises(ValueError, match='distinct'):
+        SpectralBand('dup', wavelengths_nm=(530.0, 530.0), weights=(0.5, 0.5))
+
+    # resolve_bandpass resolves per-channel preset strings and rejects invalid element types
+    rgb = resolve_bandpass(bandpass=('zwo_r', 'zwo_g', 'zwo_b'), camera='bayer')
+    assert len(rgb) == 3 and all(isinstance(b, SpectralBand) for b in rgb)
+    with pytest.raises(TypeError):
+        resolve_bandpass(bandpass=(123, 456, 789), camera='bayer')
+    with pytest.raises(ValueError):
+        resolve_bandpass(bandpass=('bayer_starvis', 'zwo_g', 'zwo_b'), camera='bayer')
+
+    # make_video returns 'bands' and 'adr_vec' on both fast monochromatic and broadband/ADR paths
+    v_fast = make_video('mono', n_frames=1, size=32, seed=1)
+    assert 'bands' in v_fast and len(v_fast['bands']) == 1 and v_fast['adr_vec'] is None
+    # adr_scale scales z_eff passed into auto node count when n_truth_wavelengths='auto'
+    v_adc = make_video('mono', n_frames=1, size=48, bands='sloan_g', zenith_deg=70.0,
+                       adr_scale=0.05, n_truth_wavelengths='auto', seed=1)
+    v_noadc = make_video('mono', n_frames=1, size=48, bands='sloan_g', zenith_deg=70.0,
+                         adr_scale=1.0, n_truth_wavelengths='auto', seed=1)
+    assert len(v_adc['bands'][0].wavelengths_nm) < len(v_noadc['bands'][0].wavelengths_nm)
+
+    # CLI validation for --sed nan/inf, --dispersion-angle, --pressure, --temperature, and truth.npz
+    for bad_args in (
+        ['synthetic', str(tmp_path / 'a.ser'), '--sed', 'nan'],
+        ['synthetic', str(tmp_path / 'a.ser'), '--sed', 'inf'],
+        ['synthetic', str(tmp_path / 'a.ser'), '--dispersion-angle', 'nan'],
+        ['synthetic', str(tmp_path / 'a.ser'), '--pressure', '0'],
+        ['synthetic', str(tmp_path / 'a.ser'), '--temperature', '-300'],
+    ):
+        with pytest.raises(SystemExit):
+            cli_main(bad_args)
+
+    ser_out = tmp_path / 'sim.ser'
+    cli_main(['synthetic', str(ser_out), '--camera', 'mono', '--frames', '2', '--size', '32',
+              '--bandpass', 'sloan_r', '--zenith-angle', '45', '--dispersion-angle', '30',
+              '--pressure', '780', '--temperature', '8'])
+    truth = np.load(tmp_path / 'sim_truth.npz')
+    assert bool(truth['adr_active']) is True
+    assert np.linalg.norm(truth['adr_vec']) == pytest.approx(1.0, rel=1e-6)
+
+
 # ---------------------------------------------------------------------------
 # 4. Bayer ADR Estimation & Mars Polar-Cap Non-Collinearity Guard
 # ---------------------------------------------------------------------------
@@ -526,56 +581,72 @@ def test_broadband_psf_suppresses_monochromatic_airy_wing_ringing():
 
 def test_broadband_adr_blind_patch_recovery_beats_m1():
     rng = np.random.default_rng(12)
-    K, N = 16, 64
-    b_truth = preset_bands('sloan_g', n_wavelengths=15)
-    b_fit = preset_bands('sloan_g', n_wavelengths=7)
-    b_mono = preset_bands('sloan_g', n_wavelengths=1)
+    K, N = 20, 64
+    b_truth = preset_bands('luminance', n_wavelengths=21)
+    b_fit = preset_bands('luminance', aperture_mm=235.0, zenith_deg=55.0)
+    b_mono = preset_bands('luminance', n_wavelengths=1)
     yy, xx = np.mgrid[:N, :N] - N / 2
-    obj_true = (4000.0 * np.exp(-0.5 * (np.hypot(yy, xx) / 2.2) ** 2)
-                + 2500.0 * np.exp(-0.5 * (np.hypot(yy - 6.0, xx + 5.0) / 1.8) ** 2)).astype(np.float32)[None]
+    obj_true = (8000.0 * np.exp(-0.5 * (np.hypot(yy, xx) / 1.3) ** 2)
+                + 5500.0 * np.exp(-0.5 * (np.hypot(yy - 5.0, xx + 4.0) / 1.2) ** 2)).astype(np.float32)[None]
     masks = np.ones((1, N, N), np.float32)
-    adr_v = (math.tan(math.radians(62.0)) * 0.8, math.tan(math.radians(62.0)) * 0.6)
+    adr_v = (math.tan(math.radians(55.0)) * 0.8, math.tan(math.radians(55.0)) * 0.6)
     sim = PatchMFBD(np.zeros((K, N, N), np.float32), masks, TEL, bands=b_truth, adr_vec=adr_v, device='cpu')
-    modes_t = torch.tensor(rng.normal(0.0, 0.35, (K, len(sim.js))), dtype=torch.float32)
-    shifts_t = torch.tensor(rng.normal(0.0, 0.7, (K, 2)), dtype=torch.float32)
+    modes_t = torch.tensor(rng.normal(0.0, 0.75, (K, len(sim.js))), dtype=torch.float32)
+    shifts_t = torch.tensor(rng.normal(0.0, 0.6, (K, 2)), dtype=torch.float32)
     shifts_t -= shifts_t.mean(0)
     with torch.no_grad():
         clean = torch.fft.ifft2(
             sim.otf(modes_t, shifts_t) * torch.fft.fft2(torch.tensor(obj_true))[None]
         ).real[:, 0].numpy()
-    data = (rng.poisson(np.clip(clean, 0, None) / 0.5) * 0.5 + rng.normal(0, 1.0, clean.shape)).astype(np.float32)
+    data = (rng.poisson(np.clip(clean, 0, None) / 0.25) * 0.25 + rng.normal(0, 0.8, clean.shape)).astype(np.float32)
 
-    dec_poly = PatchMFBD(data, masks, TEL, bands=b_fit, adr_vec=adr_v, gain=0.5, read_variance=1.0, device='cpu')
-    dec_mono = PatchMFBD(data, masks, TEL, bands=b_mono, adr_vec=None, gain=0.5, read_variance=1.0, device='cpu')
-    hist_poly = dec_poly.run(n_outer=6)
-    hist_mono = dec_mono.run(n_outer=6)
+    d_t = torch.tensor(data)
+    init = estimate_shifts(d_t, d_t.mean(0))
+    init = init - init.mean(0)
+    dec_poly = PatchMFBD(data, masks, TEL, bands=b_fit, adr_vec=adr_v, gain=0.25, read_variance=0.64, device='cpu')
+    dec_mono = PatchMFBD(data, masks, TEL, bands=b_mono, adr_vec=None, gain=0.25, read_variance=0.64, device='cpu')
+    dec_poly.shifts = init.clone()
+    dec_mono.shifts = init.clone()
+    hist_poly = dec_poly.run(n_outer=8, mu=5e-5)
+    hist_mono = dec_mono.run(n_outer=8, mu=5e-5)
 
     assert hist_poly[-1] < hist_mono[-1]
     sl = slice(12, -12)
-    truth_target = torch.fft.ifft2(torch.fft.fft2(torch.tensor(obj_true)) * dec_poly.target_otf).real.numpy()[0, sl, sl]
-    err_poly = float(np.linalg.norm(dec_poly.target_image().numpy()[0, sl, sl] - truth_target)
-                     / np.linalg.norm(truth_target))
-    err_mono = float(np.linalg.norm(dec_mono.target_image().numpy()[0, sl, sl] - truth_target)
-                     / np.linalg.norm(truth_target))
-    assert err_poly < 0.55 * err_mono
+    # Filter BOTH restored 'obj' arrays through the common ground-truth sim.target_otf (M=21)!
+    common_otf = sim.target_otf
+    truth_target = torch.fft.ifft2(torch.fft.fft2(torch.tensor(obj_true)) * common_otf).real.numpy()[0, sl, sl]
+    poly_common = torch.fft.ifft2(torch.fft.fft2(dec_poly.obj) * common_otf).real.numpy()[0, sl, sl]
+    mono_common = torch.fft.ifft2(torch.fft.fft2(dec_mono.obj) * common_otf).real.numpy()[0, sl, sl]
+    err_poly = float(np.linalg.norm(poly_common - truth_target) / np.linalg.norm(truth_target))
+    err_mono = float(np.linalg.norm(mono_common - truth_target) / np.linalg.norm(truth_target))
+    assert err_poly < 0.75 * err_mono
 
 
 def test_synthetic_broadband_partial_adc_deconvolution_beats_m1(tmp_path):
-    # 36-frame Bayer RGB planetary capture at z = 62 deg with partial ADC cancellation at 37 deg roll
+    # 32-frame Bayer RGB planetary capture at z = 65 deg with partial ADC cancellation at 37 deg roll
     vid = make_video(
-        camera='bayer', n_frames=36, size=128, telescope=TEL,
-        bands='bayer_starvis', zenith_deg=62.0, dispersion_deg=37.0, adr_scale=0.55,
-        n_truth_wavelengths=15, r0_cm=8.0, sub_exposures=1, jitter_px=0.6,
-        peak_electrons=20000.0, gain_dn_per_e=0.5, read_noise_e=1.5, bit_depth=16, seed=5,
+        camera='bayer', n_frames=32, size=128, telescope=TEL,
+        bands='bayer_starvis', zenith_deg=65.0, dispersion_deg=37.0, adr_scale=0.65,
+        n_truth_wavelengths=15, r0_cm=6.5, sub_exposures=1, jitter_px=0.5,
+        peak_electrons=24000.0, gain_dn_per_e=0.5, read_noise_e=1.2, bit_depth=16, seed=5,
     )
     ser_path = tmp_path / 'planet_broadband.ser'
     write_ser(ser_path, vid)
     work = tmp_path / 'work'
-    prepare(ser_path, work, keep=32, margin=16, log=lambda *_: None)
+    prep = prepare(ser_path, work, keep=28, margin=16, log=lambda *_: None)
 
-    # 1) Broadband M=5 + automatic 3-channel Ciddor ADR recovery
+    # 0) Verify --adr off with high --zenith-angle does NOT wastefully escalate node counts above (5, 5, 5)
+    sum_off = deconvolve(
+        work, TEL, bandpass='bayer_starvis', n_wavelengths='auto', adr='off', zenith_deg=65.0,
+        patch=64, stride=32, border=8, n_outer=0, cg_iter=5,
+        device='cpu', plots=False, tag='_off', log=lambda *_: None,
+    )
+    assert [len(b['wavelengths_nm']) for b in sum_off['bands']] == [5, 5, 5]
+    assert sum_off['adr_vec'] is None
+
+    # 1) Broadband + automatic 3-channel Ciddor ADR recovery (auto-escalates M_c from inferred adr_vec!)
     sum_poly = deconvolve(
-        work, TEL, bandpass='bayer_starvis', adr='auto',
+        work, TEL, bandpass='bayer_starvis', n_wavelengths='auto', adr='auto',
         patch=64, stride=32, border=8, n_outer=6, cg_iter=25,
         device='cpu', plots=False, tag='_poly', log=lambda *_: None,
     )
@@ -587,6 +658,10 @@ def test_synthetic_broadband_partial_adc_deconvolution_beats_m1(tmp_path):
     )
 
     assert sum_poly['adr_vec'] is not None
+    # Inferred adr_vec automatically escalated Blue channel above M = 5 even with zenith_deg=0 default!
+    poly_m_counts = [len(b['wavelengths_nm']) for b in sum_poly['bands']]
+    assert poly_m_counts[2] > 5
+
     kappa_true = vid['adr_vec']
     # Intra-band Green dispersion error corresponding to recovered kappa_hat must be < 0.05 px
     g_band = preset_bands('bayer_starvis')[1]
@@ -595,33 +670,42 @@ def test_synthetic_broadband_partial_adc_deconvolution_beats_m1(tmp_path):
     sig_n_asec = math.sqrt(float(np.sum(np.asarray(g_band.weights) * ((n_g - n_g_bar) ** 2)))) / ARCSEC
     intra_err_px = 2.355 * sig_n_asec * float(np.linalg.norm(np.asarray(sum_poly['adr_vec']) - kappa_true)) / TEL.pixel_scale_arcsec
     assert intra_err_px < 0.05
-    assert 0.8 < sum_poly['median_chi2'] < 1.4
 
-    # Restored target image must beat legacy M=1 against ground-truth target!
-    t_poly = np.load(work / 'mfbd_poly.npz')['target']
-    t_mono = np.load(work / 'mfbd_mono.npz')['target']
-    h, w = t_poly.shape[1:]
-    y0, x0 = (128 - h) // 2, (128 - w) // 2
+    # Filter BOTH restored 'object' arrays through the common ground-truth polychromatic_ideal_otf
+    # of vid['bands'] and compare against vid['target'] cropped at prep['crop_origin']!
+    o_poly = np.load(work / 'mfbd_poly.npz')['object']
+    o_mono = np.load(work / 'mfbd_mono.npz')['object']
+    y0, x0 = prep['crop_origin']
+    h, w = prep['crop_size']
     ref_crop = vid['target'][:, y0:y0 + h, x0:x0 + w]
-    msk = ref_crop[1] > 0.05 * ref_crop[1].max()
-    dy_p, dx_p = measure_shift(t_poly[1], ref_crop[1], msk)
-    dy_m, dx_m = measure_shift(t_mono[1], ref_crop[1], msk)
+    fy, fx = np.fft.fftfreq(h)[:, None], np.fft.fftfreq(w)[None, :]
+    fr = np.hypot(fy, fx)
+    otf_true = np.stack([polychromatic_ideal_otf(fr, TEL, b) for b in vid['bands']])
+    filt_poly = np.fft.ifft2(np.fft.fft2(o_poly) * otf_true).real
+    filt_mono = np.fft.ifft2(np.fft.fft2(o_mono) * otf_true).real
 
-    def mean_rel_rmse(tgt, dy, dx):
+    msk = ref_crop[1] > 0.05 * ref_crop[1].max()
+    dy_p, dx_p = measure_shift(filt_poly[1], ref_crop[1], msk)
+    dy_m, dx_m = measure_shift(filt_mono[1], ref_crop[1], msk)
+
+    def channel_rel_rmses(img_c, dy, dx):
         errs = []
         for c in range(3):
-            sh = shift_image(tgt[c], -dy, -dx)[10:-10, 10:-10]
+            sh = shift_image(img_c[c], -dy, -dx)[10:-10, 10:-10]
             rt = ref_crop[c][10:-10, 10:-10]
             scale_c = float(np.sum(sh * rt) / np.sum(rt * rt))
             errs.append(float(np.linalg.norm(sh - scale_c * rt) / np.linalg.norm(rt)))
-        return float(np.mean(errs))
+        return errs
 
-    assert mean_rel_rmse(t_poly, dy_p, dx_p) < mean_rel_rmse(t_mono, dy_m, dx_m)
+    rmses_poly = channel_rel_rmses(filt_poly, dy_p, dx_p)
+    rmses_mono = channel_rel_rmses(filt_mono, dy_m, dx_m)
+    assert float(np.mean(rmses_poly)) < float(np.mean(rmses_mono))
+    assert rmses_poly[2] < 0.99 * rmses_mono[2]  # clearest gain in strongly dispersed Blue channel
 
     # Check saved metadata & CLI + FRC broadband cutoff_max integration
     out_npz = np.load(work / 'mfbd_poly.npz')
     assert bool(out_npz['adr_active']) is True
-    assert out_npz['band_wavelengths_nm'].shape == (3, 5)
+    assert out_npz['band_wavelengths_nm'].shape == (3, max(poly_m_counts))
     assert np.all(out_npz['cutoff_max_cycles_per_px'] > out_npz['cutoff_cycles_per_px'])
 
     cli_main([

@@ -288,10 +288,11 @@ diffraction cutoff marked.
 | `--patch`, `--stride` | 64, 32 | keep stride ≈ patch / 2. Must be even for color cameras. |
 | `--mu` | 1e-3 | larger = smoother, less noise near the resolution limit |
 | `--bandpass` | `bayer_starvis` (colour) / off (mono) | broadband filter preset (`bayer_starvis`, `sloan_g`, `sloan_r`, `sloan_i`, `zwo_b`, `zwo_g`, `zwo_r`, `luminance`, `halpha`, `sii`, `ir685`) or two-column throughput CSV |
-| `--n-wavelengths` | `auto` | Stieltjes quadrature nodes $M$ per channel (`auto` chooses 1 for narrowband, 5–9 for broadband) |
+| `--n-wavelengths` | `auto` | Stieltjes quadrature nodes $M$ per channel (`auto` chooses 1 for narrowband, 5–9 for broadband at zenith, escalating up to 31 under strong atmospheric dispersion) |
 | `--sed` | `solar` | source photon spectrum (`solar`, `antares`, `achernar`, `vega`, `flat`, or Kelvin temperature) |
 | `--adr` | `auto` | intra-band atmospheric dispersion (`auto`, `geometry`, or `off`) |
-| `--zenith-angle`, `--dispersion-angle` | `0`, `0` | zenith distance $z$ and detector dispersion angle (deg) for geometric ADR |
+| `--zenith-angle`, `--dispersion-angle` | `0`, `0` | zenith distance $z$ ($0 \le z < 89^\circ$) and detector dispersion angle (deg) for geometric ADR |
+| `--pressure`, `--temperature` | `1006`, `20` | ambient dry-air pressure (hPa) and temperature (°C) for Ciddor (1996) refractivity |
 | `--wavelengths` | off (colour) / `550` (mono) | explicit monochromatic wavelength(s) in nm (`R,G,B` or single mono value; mutually exclusive with `--bandpass`) |
 | `--target-aperture` | your aperture | see "The output image" |
 | `--no-align-channels` | off | keep the color channels as fitted (no dispersion correction) |
@@ -305,8 +306,12 @@ the pixel scale is almost certainly wrong.
 ## Run time
 
 Deconvolution dominates. Its cost is roughly proportional to (number of frames) × (patches
-containing the planet) × (outer iterations). Measured on an Apple-silicon laptop GPU (MPS), with
-the default 64 px patches and 14 outer iterations:
+containing the planet) × (outer iterations). The linear conjugate-gradient object step uses a
+single precomputed OTF per channel regardless of `--n-wavelengths`, while the 40-step Adam
+wavefront pass evaluates $M$ sub-wavelength pupil FFTs per channel, so the $M = 5$
+`bayer_starvis` colour default runs roughly 2–3× slower per patch than the single-wavelength
+($M = 1$, `--wavelengths 650,530,460`) timings measured on an Apple-silicon laptop GPU (MPS)
+with 64 px patches and 14 outer iterations below:
 
 | capture | frames prepared | prep | frames deconvolved | planet patches | deconvolution |
 |---|---|---|---|---|---|

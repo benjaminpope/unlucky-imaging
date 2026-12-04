@@ -120,15 +120,23 @@ class PatchMFBD:
     masks:       (C, N, N) observation masks: np.ones((1, N, N)) for monochrome, the Bayer masks
                  (cfa.channel_masks) for color.
     telescope:   optics.Telescope (aperture, central obstruction, pixel scale).
-    wavelengths_nm: effective wavelength of each channel (length C).
+    wavelengths_nm: monochromatic wavelength of each channel in nm (length C); optional when
+                 `bands` is provided. When `bands=None`, wrapped in `SpectralBand.monochromatic`
+                 so single-wavelength runs remain bit-identical.
     gain, read_variance: photon-transfer noise parameters, scalars or one value per channel.
     j_max:       highest Noll index of the Zernike wavefront basis (j = 4 .. j_max are fitted).
     border:      width in px of the zero-weight frame around the patch.
     target_aperture_mm: aperture of the ideal telescope used for target_image() (default: the
                  real aperture).
     reference_wavelength_nm: wavelength at which the wavefront coefficients are expressed in
-                 radians (default: the median channel wavelength).
-    chunk:       frames per batch in the wavefront step (memory vs speed).
+                 radians (default: the median channel effective wavelength).
+    chunk:       base frames per batch in the wavefront step (scaled as max(1, chunk // M)).
+    bands:       optional `SpectralBand` or sequence of `C` `SpectralBand` objects defining the
+                 polychromatic quadrature nodes and weights of each channel.
+    adr_vec:     optional deterministic atmospheric dispersion vector `(kappa_y, kappa_x)` =
+                 `tan(z) * (cos psi, sin psi)` pointing toward zenith in detector `(row, col)`
+                 coordinates; shifts bluer sub-wavelengths along `+adr_vec` via Ciddor (1996).
+    pressure_hpa, temp_c: ambient dry-air pressure [hPa] and temperature [C] for Ciddor ADR.
     """
 
     def __init__(self, frames, masks, telescope: Telescope, wavelengths_nm=None, gain=1.0, read_variance=1.0,

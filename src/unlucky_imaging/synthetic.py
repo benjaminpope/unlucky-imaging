@@ -257,6 +257,8 @@ def make_video(camera='bayer', n_frames=100, size=128, telescope=None, wavelengt
       target        (C, size, size) float32 objects convolved with the ideal unobstructed telescope
                     (the best a deconvolution could hope to recover)
       shifts        (n, 2) the (dy, dx) shift applied to each frame [px]
+      bands         tuple of C SpectralBand objects used to generate the video
+      adr_vec       (kappa_y, kappa_x) atmospheric dispersion vector, or None when zero
       camera, pattern (None for mono), wavelengths_nm (tuple), telescope, sky_dn, gain_dn_per_e,
       read_noise_dn (noise per pixel in DN), bit_depth, r0_cm, seed
     """
@@ -271,11 +273,18 @@ def make_video(camera='bayer', n_frames=100, size=128, telescope=None, wavelengt
         pattern = None
     telescope = telescope or Telescope(235.0, 85.0, 0.1665)
     z_deg = validate_zenith_deg(zenith_deg)
+    disp_deg = float(dispersion_deg)
+    scale_adr = float(adr_scale)
+    if not math.isfinite(disp_deg):
+        raise ValueError(f'dispersion_deg must be finite, got {dispersion_deg!r}')
+    if not math.isfinite(scale_adr) or scale_adr < 0.0:
+        raise ValueError(f'adr_scale must be finite and >= 0, got {adr_scale!r}')
+    ciddor_refractivity(550.0, pressure_hpa=pressure_hpa, temp_c=temp_c)
     if not 1 <= bit_depth <= 16 or sub_exposures < 1:
         raise ValueError('need 1 <= bit_depth <= 16 and sub_exposures >= 1')
 
     # Exact bit-identical upstream monochromatic path when neither bands nor ADR are requested
-    if bands is None and z_deg == 0.0:
+    if bands is None and (z_deg == 0.0 or scale_adr == 0.0):
         if wavelengths_nm is None:
             wavelengths_nm = (650, 530, 460) if bayer else (550,)
         wavelengths_nm = tuple(float(w) for w in wavelengths_nm)
@@ -321,8 +330,10 @@ def make_video(camera='bayer', n_frames=100, size=128, telescope=None, wavelengt
                     frames[k] = add_detector_noise(expected[k - k0], np.random.default_rng((seed, 2, k)),
                                                    gain_dn_per_e, read_noise_e, sky_dn, bit_depth)
 
+        mono_bands = tuple(SpectralBand.monochromatic(w) for w in wavelengths_nm)
         return {'frames': frames, 'objects': scene[crop].astype(np.float32), 'target': target[crop].astype(np.float32),
                 'shifts': shifts, 'camera': camera, 'pattern': pattern, 'wavelengths_nm': wavelengths_nm,
+                'bands': mono_bands, 'adr_vec': None,
                 'telescope': telescope, 'sky_dn': float(sky_dn), 'gain_dn_per_e': float(gain_dn_per_e),
                 'read_noise_dn': float(read_noise_e * gain_dn_per_e), 'bit_depth': int(bit_depth),
                 'r0_cm': float(r0_cm), 'seed': int(seed)}
@@ -330,6 +341,11 @@ def make_video(camera='bayer', n_frames=100, size=128, telescope=None, wavelengt
     # Broadband polychromatic + Ciddor (1996) inter- and intra-band ADR forward simulation
     if bands is not None and wavelengths_nm is not None:
         raise ValueError('give either wavelengths_nm or bands, not both')
+    tan_z = scale_adr * math.tan(math.radians(z_deg))
+    z_eff = min(math.degrees(math.atan(tan_z)), 88.99)
+    psi = math.radians(disp_deg)
+    adr_vec = (tan_z * math.cos(psi), tan_z * math.sin(psi)) if tan_z > 0.0 else None
+
     if bands is None:
         wl_def = (650.0, 530.0, 460.0) if bayer else (550.0,)
         wl_in = tuple(float(w) for w in (wavelengths_nm if wavelengths_nm is not None else wl_def))
@@ -338,7 +354,7 @@ def make_video(camera='bayer', n_frames=100, size=128, telescope=None, wavelengt
         truth_bands = tuple(SpectralBand.monochromatic(w) for w in wl_in)
     else:
         truth_bands = resolve_bandpass(bandpass=bands, camera=camera, n_wavelengths=n_truth_wavelengths,
-                                       sed=sed, aperture_mm=telescope.aperture_mm, zenith_deg=z_deg,
+                                       sed=sed, aperture_mm=telescope.aperture_mm, zenith_deg=z_eff,
                                        pressure_hpa=pressure_hpa, temp_c=temp_c)
 
     wavelengths_nm = tuple(b.effective_wavelength_nm for b in truth_bands)
@@ -346,10 +362,6 @@ def make_video(camera='bayer', n_frames=100, size=128, telescope=None, wavelengt
     if telescope.cutoff(min_wl) >= 0.5:
         raise ValueError('pixels too large: the optics pass frequencies above the pixel Nyquist limit '
                          f'(cutoff {telescope.cutoff(min_wl):.2f} cycles/px at {min_wl:g} nm)')
-
-    tan_z = float(adr_scale) * math.tan(math.radians(z_deg))
-    psi = math.radians(float(dispersion_deg))
-    adr_vec = (tan_z * math.cos(psi), tan_z * math.sin(psi)) if abs(tan_z) > 0.0 else None
 
     px_rad = telescope.pixel_scale_arcsec * ARCSEC
     n_bars = [

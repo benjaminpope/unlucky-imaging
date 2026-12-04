@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import math
 import pathlib
 from typing import Sequence
+import warnings
 
 import numpy as np
 
@@ -35,17 +36,23 @@ def ciddor_refractivity(lam_nm, pressure_hpa: float = 1006.0, temp_c: float = 20
     """Dry-air refractivity (n - 1) from Ciddor (1996, Appl. Opt. 35, 1566), scaled to (P, T).
 
     lam_nm: wavelength(s) in nanometres (scalar or array-like).
-    pressure_hpa: ambient dry-air pressure in hPa (mbar).
-    temp_c: ambient temperature in degrees Celsius.
+    pressure_hpa: ambient dry-air pressure in hPa (mbar), strictly positive.
+    temp_c: ambient temperature in degrees Celsius (> -273.15 C).
     """
+    p_val = float(pressure_hpa)
+    t_val = float(temp_c)
+    if not math.isfinite(p_val) or p_val <= 0.0:
+        raise ValueError(f'pressure_hpa must be finite and > 0, got {pressure_hpa!r}')
+    if not math.isfinite(t_val) or t_val <= -273.15:
+        raise ValueError(f'temp_c must be finite and > -273.15 C, got {temp_c!r}')
     scalar = np.ndim(lam_nm) == 0
     lam = np.asarray(lam_nm, dtype=np.float64)
-    if np.any(lam <= 0):
-        raise ValueError('wavelengths must be strictly positive')
+    if np.any(~np.isfinite(lam)) or np.any(lam <= 0):
+        raise ValueError('wavelengths must be finite and strictly positive')
     sig_um2 = (1e3 / lam) ** 2  # wavenumber squared in um^-2
     # Standard dry air at 15 C (288.15 K), 1013.25 hPa, 450 ppm CO2 (Ciddor 1996, Eq. 1)
     n_std_1e8 = 5792105.0 / (238.0185 - sig_um2) + 167917.0 / (57.362 - sig_um2)
-    scale = (float(pressure_hpa) / 1013.25) * (288.15 / (float(temp_c) + 273.15))
+    scale = (p_val / 1013.25) * (288.15 / (t_val + 273.15))
     out = 1e-8 * n_std_1e8 * scale
     return float(out) if scalar else out
 
@@ -156,7 +163,23 @@ def validate_zenith_deg(zenith_deg: float) -> float:
 
 def auto_n_wavelengths(lam_nm, throughput, aperture_mm: float | None = None, zenith_deg: float = 0.0,
                        pressure_hpa: float = 1006.0, temp_c: float = 20.0) -> int:
-    """Automatic quadrature node count M_auto in [1, 11] preventing outer Airy ringing and ADR beading."""
+    """Automatic odd quadrature node count M_auto in [1, 31] preventing Airy ringing and ADR beading.
+
+    Node count is set by the stricter of two Nyquist-like overlap criteria:
+      1. Radial diffraction-ring filling: across the inner N_rings ~ 7 Airy rings, chromatic radial
+         stretch spans N_rings * (Delta_lambda / lambda_mean) * (lambda / D). Keeping inter-node
+         spacing <= 0.5 * (lambda / D) requires M >= ceil(2 * 7.25 * frac_bw) + 1 = ceil(14.5 * frac_bw) + 1,
+         with effective bandwidth max(FWHM, 3.0 * sigma_lambda) (since a top-hat has width sqrt(12)*sigma
+         ~ 3.46*sigma while skewed silicon-tail passbands under-report peak-relative FWHM). Narrowband
+         emission filters (frac_bw < 0.03, where chromatic smearing starts beyond the >30th Airy ring)
+         use M = 1.
+      2. Intra-band ADR overlap ("string-of-pearls" guard): over the central 96% photon-flux span
+         [q_0.02, q_0.98] (avoiding zero-weight wing extrapolation), differential refraction smears
+         the PSF by Delta_theta_ADR. Whenever Delta_theta_ADR exceeds 1/8 of the blue-edge Airy scale
+         lambda_min / D (`ratio = 2 * Delta_theta_ADR / (lambda_min / D) > 0.25`, using a 200 mm
+         default amateur planetary aperture if `aperture_mm` is unspecified), `ceil(ratio) + 1` keeps
+         adjacent spectral PSFs within <= 0.5 * (lambda_min / D). Clamped at M_max = 31 with a warning.
+    """
     z_deg = validate_zenith_deg(zenith_deg)
     lam = np.asarray(lam_nm, dtype=np.float64).ravel()
     w_raw = np.maximum(np.asarray(throughput, dtype=np.float64).ravel(), 0.0)
@@ -197,7 +220,15 @@ def auto_n_wavelengths(lam_nm, throughput, aperture_mm: float | None = None, zen
     m = max(m_bw, m_adr)
     if m > 1 and m % 2 == 0:
         m += 1
-    return int(np.clip(m, 1, 11))
+    if m > 31:
+        warnings.warn(
+            f'auto_n_wavelengths clamped from {m} to 31; extreme atmospheric dispersion suggests '
+            'using an atmospheric dispersion corrector (ADC) or an explicit --n-wavelengths override',
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return 31
+    return int(max(m, 1))
 
 
 @dataclass(frozen=True)
@@ -220,6 +251,8 @@ class SpectralBand:
             order = np.argsort(lams)
             lams = lams[order]
             wts = wts[order]
+        if lams.size > 1 and np.any(np.diff(lams) <= 0):
+            raise ValueError('wavelengths_nm must contain strictly distinct wavelengths')
         wts = wts / float(np.sum(wts))
         object.__setattr__(self, 'wavelengths_nm', tuple(float(x) for x in lams))
         object.__setattr__(self, 'weights', tuple(float(x) for x in wts))
@@ -306,7 +339,8 @@ def adr_shifts_arcsec(band: SpectralBand, zenith_deg: float, pressure_hpa: float
 
 
 def imx183_mono_qe(lam_nm, include_ar_window: bool = True) -> np.ndarray:
-    """Back-illuminated Sony IMX183 monochrome CMOS quantum efficiency (optionally x AR window)."""
+    """Back-illuminated Sony IMX183CLK-J monochrome CMOS quantum efficiency (digitized from Sony / ZWO
+    ASI183MM Pro published QE curve, peak 0.84 at 530 nm; optionally x ZWO D32-2-AR protective window)."""
     lam = np.asarray(lam_nm, dtype=np.float64)
     lam_pts = np.array([350, 380, 400, 425, 450, 480, 500, 530, 560, 600, 650, 700, 750, 800, 850, 900, 950, 1000, 1050],
                        dtype=np.float64)
@@ -321,7 +355,8 @@ def imx183_mono_qe(lam_nm, include_ar_window: bool = True) -> np.ndarray:
 
 
 def canon_l_transmission(lam_nm) -> np.ndarray:
-    """Multi-element fluorite/UD refractive lens glass + anti-reflection coating transmission."""
+    """Representative multi-element fluorite/UD telephoto lens glass + sub-wavelength anti-reflection
+    coating transmission (flint-glass UV roll-off below 390 nm, ~88-90% plateau across 480-800 nm)."""
     lam = np.asarray(lam_nm, dtype=np.float64)
     pts_l = np.array([350, 375, 400, 430, 480, 650, 800, 950, 1050], dtype=np.float64)
     pts_t = np.array([0.02, 0.30, 0.68, 0.82, 0.88, 0.90, 0.88, 0.82, 0.75], dtype=np.float64)
@@ -329,11 +364,15 @@ def canon_l_transmission(lam_nm) -> np.ndarray:
 
 
 def _top_hat(lam: np.ndarray, lam_on: float, lam_off: float, peak: float = 0.97, edge: float = 3.5) -> np.ndarray:
-    return peak * 0.25 * (1.0 + np.tanh((lam - lam_on) / edge)) * (1.0 - np.tanh((lam - lam_off) / edge))
+    """Hard-coated interference filter profile with OD4 out-of-band blocking."""
+    tr = peak * 0.25 * (1.0 + np.tanh((lam - lam_on) / edge)) * (1.0 - np.tanh((lam - lam_off) / edge))
+    return np.where(tr < 1e-4 * peak, 0.0, tr)
 
 
 def starvis_bayer_rgb(lam_nm, uvir_cut: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Sony Starvis / Starvis-2 colour CMOS (IMX224/462/585/678) R, G, B responses."""
+    """Sony Starvis / Starvis-2 colour CMOS (IMX224/462/585/678 datasheet family) on-chip organic pigment
+    CFA R, G, B responses (peaks ~460 nm B, ~532 nm G, ~582 nm R cut-on), multiplied when `uvir_cut=True`
+    by a standard 402-695 nm UV/IR-cut window blocking the >770 nm silicon dye transparency leak."""
     lam = np.asarray(lam_nm, dtype=np.float64)
     si_qe = np.clip(0.85 - 0.05 * (lam - 530.0) / 150.0 - 0.18 * ((lam - 550.0) / 180.0) ** 2, 0.05, 0.95)
     r_dye = 0.5 * (1.0 + np.tanh((lam - 582.0) / 14.0))
@@ -350,7 +389,12 @@ def starvis_bayer_rgb(lam_nm, uvir_cut: bool = True) -> tuple[np.ndarray, np.nda
 def blackbody_photon_sed(lam_nm, temp_k: float | str = 5778.0, m_giant_tio: bool = False) -> np.ndarray:
     """Relative photon spectral energy distribution S_photon(lambda) per unit wavelength.
 
-    temp_k: blackbody temperature in Kelvin, or one of 'solar' (5778 K), 'antares' (3660 K + TiO),
+    Planck photon radiance proportional to lambda^-4 / (exp(hc / (lambda k_B T)) - 1). When
+    `m_giant_tio=True` (or `temp_k='antares'`), applies an approximate M-supergiant TiO alpha/gamma
+    molecular absorption blanket across the 516, 555, 595, 622, and 712 nm bandheads (cf. Valenti,
+    Piskunov & Johns-Krull 1998, ApJ 498, 851).
+
+    temp_k: finite blackbody temperature > 0 K, or one of 'solar' (5778 K), 'antares' (3660 K + TiO),
             'achernar' (15000 K), 'vega' (9600 K), or 'flat' (constant photon rate per nm).
     """
     lam = np.asarray(lam_nm, dtype=np.float64)
@@ -369,8 +413,8 @@ def blackbody_photon_sed(lam_nm, temp_k: float | str = 5778.0, m_giant_tio: bool
                                  'or give a Kelvin temperature') from exc
     else:
         t_val = float(temp_k)
-    if t_val <= 0:
-        raise ValueError(f'blackbody temperature must be > 0 K, got {t_val}')
+    if not math.isfinite(t_val) or t_val <= 0.0:
+        raise ValueError(f'blackbody temperature must be finite and > 0 K, got {temp_k!r}')
 
     exponent = np.clip(_HC_OVER_K_NM_K / (lam * t_val), 1e-12, 500.0)
     ph = (lam / 550.0) ** -4.0 / np.expm1(exponent)
@@ -452,6 +496,7 @@ def preset_bands(name: str, n_wavelengths: int | str = 'auto', sed: str | float 
                                             pressure_hpa=pressure_hpa, temp_c=temp_c, name=canonical)
     if canonical == 'ir685':
         filt = 0.96 * 0.5 * (1.0 + np.tanh((lam - 685.0) / 4.0))
+        filt = np.where(filt < 1e-4 * 0.96, 0.0, filt)
         return SpectralBand.from_throughput(lam, filt * qe, n_wavelengths=n_wavelengths,
                                             aperture_mm=aperture_mm, zenith_deg=zenith_deg,
                                             pressure_hpa=pressure_hpa, temp_c=temp_c, name='ir685')
@@ -502,25 +547,36 @@ def resolve_bandpass(bandpass=None, wavelengths_nm=None, camera: str = 'bayer',
         else:
             return (SpectralBand.monochromatic(550.0, name='mono'),)
 
-    if isinstance(bandpass, SpectralBand):
-        out = (bandpass,)
-    elif isinstance(bandpass, Sequence) and not isinstance(bandpass, (str, bytes, pathlib.Path)):
-        out = tuple(bandpass)
-    else:
-        bp_str = str(bandpass)
-        key = bp_str.strip().lower()
-        if key in PRESET_NAMES or key in _PRESET_ALIASES:
-            res = preset_bands(key, n_wavelengths=n_wavelengths, sed=sed, aperture_mm=aperture_mm,
-                               zenith_deg=z_deg, pressure_hpa=pressure_hpa, temp_c=temp_c)
-            out = res if isinstance(res, tuple) else (res,)
-        else:
+    def _resolve_one(spec):
+        if isinstance(spec, SpectralBand):
+            return (spec,)
+        if isinstance(spec, (str, pathlib.Path)):
+            bp_str = str(spec)
+            key = bp_str.strip().lower()
+            if key in PRESET_NAMES or key in _PRESET_ALIASES:
+                res = preset_bands(key, n_wavelengths=n_wavelengths, sed=sed, aperture_mm=aperture_mm,
+                                   zenith_deg=z_deg, pressure_hpa=pressure_hpa, temp_c=temp_c)
+                return res if isinstance(res, tuple) else (res,)
             p = pathlib.Path(bp_str)
             if p.is_file():
-                out = (SpectralBand.from_file(p, n_wavelengths=n_wavelengths, sed=sed,
-                                              aperture_mm=aperture_mm, zenith_deg=z_deg,
-                                              pressure_hpa=pressure_hpa, temp_c=temp_c),)
-            else:
-                raise ValueError(f'unknown bandpass preset or missing file: {bandpass!r}')
+                return (SpectralBand.from_file(p, n_wavelengths=n_wavelengths, sed=sed,
+                                               aperture_mm=aperture_mm, zenith_deg=z_deg,
+                                               pressure_hpa=pressure_hpa, temp_c=temp_c),)
+            raise ValueError(f'unknown bandpass preset or missing file: {spec!r}')
+        raise TypeError(f'bandpass must be a SpectralBand, preset/file path, or sequence thereof, '
+                        f'got {type(spec).__name__}')
+
+    if isinstance(bandpass, Sequence) and not isinstance(bandpass, (str, bytes, pathlib.Path)):
+        resolved = []
+        for elem in bandpass:
+            sub = _resolve_one(elem)
+            if len(sub) != 1:
+                raise ValueError(f'sequence bandpass element {elem!r} expanded to {len(sub)} bands; '
+                                 'expected 1 band per channel')
+            resolved.extend(sub)
+        out = tuple(resolved)
+    else:
+        out = _resolve_one(bandpass)
 
     if len(out) != n_ch:
         raise ValueError(f'{camera} data need {n_ch} wavelength/band(s), got {len(out)}')
