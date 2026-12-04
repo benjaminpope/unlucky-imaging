@@ -273,17 +273,6 @@ def asi183_noise_model(
     else:
         gain_setting = float(gain_setting)
 
-    hdr_offset = _header_get_ci(header, 'OFFSET', 'BLKLEVEL')
-    if offset_adu is None:
-        if hdr_offset is not None:
-            offset_adu = float(hdr_offset)
-        elif camera_settings is not None and camera_settings.get('offset') is not None:
-            offset_adu = float(camera_settings['offset'])
-        else:
-            offset_adu = 0.0
-    else:
-        offset_adu = float(offset_adu)
-
     if read_noise_e is None:
         hdr_rn = _header_get_ci(header, 'RDNOISE', 'READNOIS')
         read_noise_e = float(hdr_rn) if hdr_rn is not None else _asi183_read_noise(gain_setting)
@@ -305,6 +294,20 @@ def asi183_noise_model(
             shifted16 = False
     else:
         shifted16 = False
+
+    hdr_offset = _header_get_ci(header, 'OFFSET', 'BLKLEVEL')
+    if offset_adu is None:
+        if hdr_offset is not None:
+            raw_off = float(hdr_offset)
+        elif camera_settings is not None and camera_settings.get('offset') is not None:
+            raw_off = float(camera_settings['offset'])
+        else:
+            raw_off = 0.0
+        # SharpCap Brightness / OFFSET / BLKLEVEL are recorded in unshifted 12-bit camera units;
+        # scale to 16-bit container ADU when values are left-shifted by 4 bits.
+        offset_adu = (raw_off * 16.0) if (bit_depth == 16 and shifted16) else raw_off
+    else:
+        offset_adu = float(offset_adu)
 
     if quantization_step is None:
         qstep = 16.0 if (bit_depth == 16 and shifted16) else 1.0
@@ -981,19 +984,33 @@ def load_fits_run(
             raise FileNotFoundError(f'No FITS files found in directory {path}')
 
         end_idx = None if max_frames is None else start_frame + int(max_frames)
-        selected = fits_files[start_frame:end_idx]
-        if not selected:
-            raise ValueError(f'Frame slice [{start_frame}:{end_idx}] is empty for {len(fits_files)} files')
-
         settings_files = sorted(path.glob('*.CameraSettings.txt'))
         if settings_files:
             cam_settings = parse_sharpcap_settings(settings_files[0])
 
-        first_img, header0 = _read_fits_bytes(selected[0].read_bytes())
-        if first_img.ndim == 3 and len(selected) == 1:
-            cube = first_img
-            frame_names = [f'{selected[0].name}[{k}]' for k in range(cube.shape[0])]
+        if len(fits_files) == 1:
+            first_img, header0 = _read_fits_bytes(fits_files[0].read_bytes())
+            if first_img.ndim == 3:
+                cube = np.ascontiguousarray(first_img[start_frame:end_idx])
+                if cube.shape[0] == 0:
+                    raise ValueError(f'Frame slice [{start_frame}:{end_idx}] is empty for {first_img.shape[0]} frames')
+                frame_names = [f'{fits_files[0].name}[{k}]' for k in range(start_frame, start_frame + cube.shape[0])]
+            elif first_img.ndim == 2:
+                selected = fits_files[start_frame:end_idx]
+                if not selected:
+                    raise ValueError(f'Frame slice [{start_frame}:{end_idx}] is empty for 1 file')
+                cube = first_img[None]
+                t0, jd0 = _extract_frame_time(header0)
+                unix_times.append(t0)
+                jds.append(jd0)
+                frame_names.append(fits_files[0].name)
+            else:
+                raise ValueError(f'Expected 2-D or 3-D FITS data, got shape {first_img.shape} in {fits_files[0].name}')
         else:
+            selected = fits_files[start_frame:end_idx]
+            if not selected:
+                raise ValueError(f'Frame slice [{start_frame}:{end_idx}] is empty for {len(fits_files)} files')
+            first_img, header0 = _read_fits_bytes(selected[0].read_bytes())
             if first_img.ndim != 2:
                 raise ValueError(f'Expected 2-D frames in directory, got shape {first_img.shape} in {selected[0].name}')
             H, W = first_img.shape
@@ -1031,11 +1048,7 @@ def load_fits_run(
                 )
 
             end_idx = None if max_frames is None else start_frame + int(max_frames)
-            selected_members = members[start_frame:end_idx]
-            if not selected_members:
-                raise ValueError(f'Frame slice [{start_frame}:{end_idx}] is empty for {len(members)} zip entries')
-
-            run_dir_prefix = selected_members[0].rsplit('/', 1)[0] if '/' in selected_members[0] else ''
+            run_dir_prefix = members[0].rsplit('/', 1)[0] if '/' in members[0] else ''
             settings_members = sorted(
                 n for n in all_names
                 if n.endswith('.CameraSettings.txt')
@@ -1046,12 +1059,32 @@ def load_fits_run(
             if settings_members:
                 cam_settings = parse_sharpcap_settings(zf.read(settings_members[0]).decode('utf-8', errors='replace'))
 
-            first_img, header0 = _read_fits_bytes(zf.read(selected_members[0]))
-            if first_img.ndim == 3 and len(selected_members) == 1:
-                cube = first_img
-                base = selected_members[0].rsplit('/', 1)[-1]
-                frame_names = [f'{base}[{k}]' for k in range(cube.shape[0])]
+            if len(members) == 1:
+                first_img, header0 = _read_fits_bytes(zf.read(members[0]))
+                if first_img.ndim == 3:
+                    cube = np.ascontiguousarray(first_img[start_frame:end_idx])
+                    if cube.shape[0] == 0:
+                        raise ValueError(
+                            f'Frame slice [{start_frame}:{end_idx}] is empty for {first_img.shape[0]} frames'
+                        )
+                    base = members[0].rsplit('/', 1)[-1]
+                    frame_names = [f'{base}[{k}]' for k in range(start_frame, start_frame + cube.shape[0])]
+                elif first_img.ndim == 2:
+                    selected_members = members[start_frame:end_idx]
+                    if not selected_members:
+                        raise ValueError(f'Frame slice [{start_frame}:{end_idx}] is empty for 1 zip entry')
+                    cube = first_img[None]
+                    t0, jd0 = _extract_frame_time(header0)
+                    unix_times.append(t0)
+                    jds.append(jd0)
+                    frame_names.append(members[0].rsplit('/', 1)[-1])
+                else:
+                    raise ValueError(f'Expected 2-D or 3-D FITS data in zip, got shape {first_img.shape}')
             else:
+                selected_members = members[start_frame:end_idx]
+                if not selected_members:
+                    raise ValueError(f'Frame slice [{start_frame}:{end_idx}] is empty for {len(members)} zip entries')
+                first_img, header0 = _read_fits_bytes(zf.read(selected_members[0]))
                 if first_img.ndim != 2:
                     raise ValueError(f'Expected 2-D frames in zip, got shape {first_img.shape}')
                 H, W = first_img.shape
@@ -1376,6 +1409,7 @@ def prepare_fits_run(
     border: int = 16,
     smooth_sigma: float = 2.0,
     search_radius: float | None = None,
+    require_calibrated_gain: bool = False,
 ) -> dict[str, Any]:
     """Load, track, calibrate and optionally write an `unlucky-imaging`-compatible workdir.
 
@@ -1384,6 +1418,30 @@ def prepare_fits_run(
     `timestamps_s.npy` for Huntsman-aware downstream solvers.
     """
     run = load_fits_run(source, run_prefix=run_prefix, max_frames=max_frames, start_frame=start_frame)
+    bayer_hdr = _header_get_ci(run.header, 'BAYERPAT', 'COLORTYP')
+    if bayer_hdr is not None and str(bayer_hdr).strip().upper() not in ('', 'MONO', 'MONOCHROME'):
+        raise ValueError(
+            f'Bayer colour FITS capture (BAYERPAT={bayer_hdr!r}) is not supported by monochrome '
+            'FITS integer tracking; provide monochrome FITS or a raw Bayer SER video'
+        )
+    cs_space = (run.camera_settings or {}).get('colour_space', '')
+    if isinstance(cs_space, str) and any(
+        tag in cs_space.upper() for tag in ('RGB', 'BAYER', 'RGGB', 'GRBG', 'GBRG', 'BGGR')
+    ):
+        raise ValueError(
+            f'Colour FITS capture (Colour Space={cs_space!r}) is not supported by monochrome '
+            'FITS integer tracking; provide monochrome FITS or a raw Bayer SER video'
+        )
+    if require_calibrated_gain:
+        has_egain = _header_get_ci(run.header, 'EGAIN') is not None
+        inst_hdr = str(_header_get_ci(run.header, 'INSTRUME', 'CAMERA') or '')
+        cs_cam = str((run.camera_settings or {}).get('camera') or '')
+        is_asi183 = ('183' in inst_hdr) or ('183' in cs_cam)
+        if not (has_egain or is_asi183):
+            raise ValueError(
+                'FITS capture lacks an EGAIN header card and is not identified as ZWO ASI183; '
+                'add EGAIN [e-/ADU] to the FITS header or use --preset huntsman-{400,200,70}mm'
+            )
     cropped, offsets_yx, sky_k, sig_cube, valid_mask, track_meta = track_and_crop_cube(
         run.cube,
         crop_size=crop_size,
@@ -1644,9 +1702,25 @@ def run_huntsman(
     )
     crop_h, crop_w = prep_out['prep']['crop_size']
     min_dim = min(int(crop_h), int(crop_w))
-    p_sz = min(64, min_dim) if patch is None else min(int(patch), min_dim)
-    s_sz = max(1, p_sz // 2) if stride is None else min(int(stride), max(1, p_sz))
-    b_sz = min(8, max(2, p_sz // 8)) if border is None else int(border)
+    orig_patch = 64 if patch is None else int(patch)
+    p_sz = min(orig_patch, min_dim)
+    was_clamped = p_sz < orig_patch
+
+    if border is None:
+        b_sz = min(8, max(1 if p_sz < 16 else 2, p_sz // 8))
+    elif was_clamped:
+        b_sz = min(int(border), max(1, round(int(border) * p_sz / max(orig_patch, 1))))
+    else:
+        b_sz = int(border)
+    b_sz = min(b_sz, max(0, (p_sz - 1) // 2))
+
+    max_interior = max(1, p_sz - 2 * b_sz)
+    if stride is None:
+        s_sz = max(1, min(p_sz // 2, max_interior))
+    elif was_clamped:
+        s_sz = max(1, min(round(int(stride) * p_sz / max(orig_patch, 1)), max_interior))
+    else:
+        s_sz = int(stride)
 
     deconv_kw = dict(
         telescope=tel,

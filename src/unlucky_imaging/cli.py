@@ -210,9 +210,12 @@ def _add_deconv_args(p, huntsman_defaults: bool = False):
                    help='outer (object/wavefront) iterations')
     g.add_argument('--jmax', type=int, default=21 if huntsman_defaults else 15,
                    help='highest Zernike (Noll) index fitted')
-    g.add_argument('--patch', type=int, default=64, help='patch size in native px (default 64)')
-    g.add_argument('--stride', type=int, default=32, help='patch spacing in native px (default 32)')
-    g.add_argument('--border', type=int, default=8, help='zero-weight patch border in native px (default 8)')
+    g.add_argument('--patch', type=int, default=None if huntsman_defaults else 64,
+                   help='patch size in native px (default: auto on huntsman, else 64)')
+    g.add_argument('--stride', type=int, default=None if huntsman_defaults else 32,
+                   help='patch spacing in native px (default: auto on huntsman, else 32)')
+    g.add_argument('--border', type=int, default=None if huntsman_defaults else 8,
+                   help='zero-weight patch border in native px (default: auto on huntsman, else 8)')
     g.add_argument('--mu', type=float, default=1e-3, help='regularisation strength (default 1e-3)')
     g.add_argument('--target-aperture', type=float,
                    help='aperture in mm of the ideal telescope the output is shown through (default: --aperture)')
@@ -266,16 +269,25 @@ def _prep_kwargs(args):
 
 def _run_prep_stage(args):
     if is_fits_capture(args.capture):
-        prepare_fits_run(
-            args.capture,
-            args.workdir,
-            crop_size=args.crop_size,
-            mode=args.target_mode,
-            run_prefix=args.run_prefix,
-            max_frames=args.max_frames,
-            start_frame=args.start_frame,
-            sat_dilate=args.sat_dilate,
-        )
+        if args.camera == 'bayer' or args.pattern is not None:
+            sys.exit(
+                'error: Bayer colour FITS captures (--camera bayer / --pattern) are not supported by '
+                'monochrome FITS integer tracking; provide monochrome FITS or a raw Bayer SER video'
+            )
+        try:
+            prepare_fits_run(
+                args.capture,
+                args.workdir,
+                crop_size=args.crop_size,
+                mode=args.target_mode,
+                run_prefix=args.run_prefix,
+                max_frames=args.max_frames,
+                start_frame=args.start_frame,
+                sat_dilate=args.sat_dilate,
+                require_calibrated_gain=(getattr(args, 'preset', None) is None),
+            )
+        except ValueError as exc:
+            sys.exit(f'error: {exc}')
     else:
         from .prep import prepare
         prepare(args.capture, args.workdir, **_prep_kwargs(args))
@@ -303,6 +315,11 @@ def cmd_run(args):
 
 
 def cmd_huntsman(args):
+    if args.camera == 'bayer' or args.pattern is not None:
+        sys.exit(
+            'error: Bayer colour FITS captures (--camera bayer / --pattern) are not supported by '
+            'monochrome FITS integer tracking; provide monochrome FITS or a raw Bayer SER video'
+        )
     if args.wavelengths is not None and args.bandpass is not None:
         sys.exit('error: give either --wavelengths or --bandpass, not both')
     if args.fit_adr and args.object_mode != 'point':
@@ -310,50 +327,53 @@ def cmd_huntsman(args):
     if args.frc and args.object_mode == 'point':
         sys.exit('error: --frc cannot be used with --object-mode point (frozen impulse fixes the spatial spectrum a priori; use --object-mode positive)')
     tel = _telescope(args)
-    run_huntsman(
-        args.capture,
-        args.workdir,
-        tel,
-        run_prefix=args.run_prefix,
-        max_frames=args.max_frames,
-        start_frame=args.start_frame,
-        n_frames=args.frames,
-        crop_size=args.crop_size,
-        mode=args.target_mode,
-        sat_dilate=args.sat_dilate,
-        bandpass=args.bandpass,
-        wavelengths_nm=args.wavelengths,
-        n_wavelengths=args.n_wavelengths,
-        sed=args.sed,
-        adr=args.adr,
-        zenith_deg=args.zenith_angle,
-        dispersion_deg=args.dispersion_angle,
-        pressure_hpa=args.pressure,
-        temp_c=args.temperature,
-        oversample=args.oversample,
-        object_mode=args.object_mode,
-        r0_mm=args.r0_mm,
-        lam_static=args.lam_static,
-        lam_temporal=args.lam_temporal,
-        fit_photometry=args.fit_photometry,
-        floor_dn=args.floor_dn,
-        target_cutoff_max_cyc_px=args.target_cutoff_max,
-        tv_weight=args.tv_weight,
-        fit_adr=args.fit_adr,
-        patch=args.patch,
-        stride=args.stride,
-        border=args.border,
-        j_max=args.jmax,
-        n_outer=args.outer,
-        mu=args.mu,
-        target_aperture_mm=args.target_aperture,
-        signal_threshold=args.threshold,
-        frc=args.frc,
-        block_size=args.block_size,
-        device=args.device,
-        tag=args.tag,
-        log=_log,
-    )
+    try:
+        run_huntsman(
+            args.capture,
+            args.workdir,
+            tel,
+            run_prefix=args.run_prefix,
+            max_frames=args.max_frames,
+            start_frame=args.start_frame,
+            n_frames=args.frames,
+            crop_size=args.crop_size,
+            mode=args.target_mode,
+            sat_dilate=args.sat_dilate,
+            bandpass=args.bandpass,
+            wavelengths_nm=args.wavelengths,
+            n_wavelengths=args.n_wavelengths,
+            sed=args.sed,
+            adr=args.adr,
+            zenith_deg=args.zenith_angle,
+            dispersion_deg=args.dispersion_angle,
+            pressure_hpa=args.pressure,
+            temp_c=args.temperature,
+            oversample=args.oversample,
+            object_mode=args.object_mode,
+            r0_mm=args.r0_mm,
+            lam_static=args.lam_static,
+            lam_temporal=args.lam_temporal,
+            fit_photometry=args.fit_photometry,
+            floor_dn=args.floor_dn,
+            target_cutoff_max_cyc_px=args.target_cutoff_max,
+            tv_weight=args.tv_weight,
+            fit_adr=args.fit_adr,
+            patch=args.patch,
+            stride=args.stride,
+            border=args.border,
+            j_max=args.jmax,
+            n_outer=args.outer,
+            mu=args.mu,
+            target_aperture_mm=args.target_aperture,
+            signal_threshold=args.threshold,
+            frc=args.frc,
+            block_size=args.block_size,
+            device=args.device,
+            tag=args.tag,
+            log=_log,
+        )
+    except ValueError as exc:
+        sys.exit(f'error: {exc}')
 
 
 def _run_frc(args, kw):
@@ -379,7 +399,10 @@ def cmd_frc(args):
     if not (even.exists() and odd.exists()):
         sys.exit(f'error: {even.name} and {odd.name} not found in {wd}; run '
                  '`unlucky-imaging deconvolve ... --half even` and `--half odd` first')
-    compare_halves(even, odd, out_dir=wd, key=args.key, log=_log)
+    try:
+        compare_halves(even, odd, out_dir=wd, key=args.key, log=_log)
+    except ValueError as exc:
+        sys.exit(f'error: {exc}')
 
 
 def cmd_plot(args):

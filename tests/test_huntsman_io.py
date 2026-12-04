@@ -175,8 +175,9 @@ def test_asi183_noise_model_exact_formulas():
     assert nm16.saturation_adu == pytest.approx(4094.0)
 
     # Standard SharpCap left-shifted RAW16 (4-bit left shift: qstep=16, egain=egain12/16, sat=65504)
+    # Brightness=50 in CameraSettings.txt is in unshifted 12-bit units -> 50 * 16 = 800 ADU in 16-bit container
     nm16_sh = asi183_noise_model(
-        {'BITPIX': 16}, mono16_shifted=True, camera_settings={'gain': 111.0, 'offset': 800.0}
+        {'BITPIX': 16}, mono16_shifted=True, camera_settings={'gain': 111.0, 'offset': 50.0}
     )
     assert nm16_sh.gain_setting == pytest.approx(111.0)
     assert nm16_sh.offset_adu == pytest.approx(800.0)
@@ -184,6 +185,9 @@ def test_asi183_noise_model_exact_formulas():
     assert nm16_sh.quantization_step == pytest.approx(16.0)
     assert nm16_sh.read_variance_dn2 == pytest.approx((2.0 * 16.0) ** 2 + (16.0 ** 2) / 12.0, rel=1e-12)
     assert nm16_sh.saturation_adu == pytest.approx(65504.0)
+    # Explicit offset_adu kwarg is already in container ADU and must not be multiplied by 16 again
+    nm16_explicit = asi183_noise_model({'BITPIX': 16}, mono16_shifted=True, gain_setting=111.0, offset_adu=800.0)
+    assert nm16_explicit.offset_adu == pytest.approx(800.0)
 
     # Datasheet fallback without EGAIN card
     nm_ds8 = asi183_noise_model(gain_setting=0, bit_depth=8)
@@ -415,8 +419,41 @@ def test_load_fits_run_directory_cube_and_zip_stream(tmp_path):
     sh_run = load_fits_run(sh_dir / 'raw16.fits')
     assert sh_run.noise_model.quantization_step == pytest.approx(16.0)
     assert sh_run.noise_model.egain == pytest.approx(1.0 / 16.0)
-    assert sh_run.noise_model.offset_adu == pytest.approx(50.0)
+    assert sh_run.noise_model.offset_adu == pytest.approx(800.0)
     assert sh_run.noise_model.saturation_adu == pytest.approx(65504.0)
+    # Sky=60 unshifted 12-bit ADU -> 960 shifted 16-bit ADU -> 10 e- Poisson + (32 ADU)^2 read + 16^2/12 quant
+    assert sh_run.noise_model.sky_variance_dn2(960.0) == pytest.approx(
+        (960.0 - 800.0) * 16.0 + (2.0 * 16.0) ** 2 + (16.0 ** 2) / 12.0, rel=1e-12
+    )
+
+    # 5. Frame slicing (start_frame > 0, max_frames) on a single 3-D FITS cube inside a directory AND a .zip
+    cube_dir = tmp_path / 'single_cube_dir'
+    cube_dir.mkdir()
+    cube_bytes = _make_fits_bytes(
+        frames_u16, {'EGAIN': 1.0, 'GAIN': 111, 'OFFSET': 50, 'EXPTIME': 0.002, 'FPS': 250.0, 'FILTER': 'r_2'}
+    )
+    (cube_dir / 'burst3d.fits').write_bytes(cube_bytes)
+    sub_dir_run = load_fits_run(cube_dir, start_frame=2, max_frames=4)
+    assert sub_dir_run.cube.shape == (4, 32, 40)
+    assert np.array_equal(sub_dir_run.cube, frames_u16[2:6])
+
+    cube_zip = tmp_path / 'single_cube.zip'
+    with zipfile.ZipFile(cube_zip, 'w') as zf:
+        zf.writestr('run3d/burst3d.fits', cube_bytes)
+    sub_zip_run = load_fits_run(cube_zip, start_frame=2, max_frames=4)
+    assert sub_zip_run.cube.shape == (4, 32, 40)
+    assert np.array_equal(sub_zip_run.cube, frames_u16[2:6])
+
+    # 6. Bayer CFA FITS and uncalibrated non-ASI183 FITS rejection in prepare_fits_run
+    bayer_fits = tmp_path / 'bayer_cfa.fits'
+    bayer_fits.write_bytes(_make_fits_bytes(frames_u16[:4], {'EGAIN': 1.0, 'BAYERPAT': 'RGGB'}))
+    with pytest.raises(ValueError, match='Bayer'):
+        prepare_fits_run(bayer_fits, crop_size=16)
+
+    mystery_fits = tmp_path / 'mystery_cam.fits'
+    mystery_fits.write_bytes(_make_fits_bytes(frames_u16[:4], {'INSTRUME': 'GenericCMOS', 'EXPTIME': 0.002}))
+    with pytest.raises(ValueError, match='EGAIN'):
+        prepare_fits_run(mystery_fits, crop_size=16, require_calibrated_gain=True)
 
 
 # ---------------------------------------- 5. integer-pixel tracking, zero interpolation & workdir

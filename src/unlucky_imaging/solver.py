@@ -1073,16 +1073,44 @@ class PatchMFBD:
                 if active_mask is not None:
                     zm = zm * active_mask
                 self.z_dynamic -= zm[None, :]
-                self.modes_static += zm @ self.L_noll.T
+                dm_stat = zm @ self.L_noll.T
+                if active_mask is not None:
+                    dm_stat = dm_stat * active_mask
+                self.modes_static += dm_stat
             self.modes_dynamic = self.z_dynamic @ self.L_noll.T
             self.modes = self.modes_dynamic + self.modes_static[None, :]
+
+    def _total_objective(self, lam_modes: float = 1e-2, active_mask: torch.Tensor | None = None) -> float:
+        """Full data + prior negative log-likelihood (including Tobit censored NLL and Noll/L2 prior)."""
+        with torch.no_grad():
+            O_c = torch.fft.fft2(self.obj)
+            data_nll = sum(
+                float(self._per_frame_nll(sl, self.modes[sl], self.shifts[sl], O_c).sum())
+                for sl in self._chunks()
+            )
+            if self.r0_mm is not None and self.z_dynamic is not None:
+                z_eff = self.z_dynamic * active_mask[None, :] if active_mask is not None else self.z_dynamic
+                a_eff = self.modes_static * active_mask if active_mask is not None else self.modes_static
+                prior_nll = 0.5 * float(z_eff.pow(2).sum()) + 0.5 * self.lam_static * float(a_eff.pow(2).sum())
+                if self.lam_temporal > 0.0 and self.K > 1:
+                    dz = z_eff[1:] - z_eff[:-1]
+                    prior_nll += 0.5 * self.lam_temporal * float(dz.pow(2).sum())
+            else:
+                m_eff = self.modes * active_mask[None, :] if active_mask is not None else self.modes
+                prior_nll = 0.5 * float(lam_modes) * float(m_eff.pow(2).sum()) * self.n_obs / max(self.K, 1)
+            return data_nll + prior_nll
 
     def _adr_basin_check(self, adam_steps: int = 35, lr_modes: float = 0.05, lr_shift: float = 0.05,
                          lam_modes: float = 1e-2, max_radial_order: int | None = None):
         """Test the 180-deg reversed dispersion basin `-adr_vec` from clean zero aberrations."""
         if not self.fit_adr or self.adr_vec is None:
             return
-        chi2_orig = self.chi2()
+        if max_radial_order is not None and len(self.js) > 0:
+            act_np = (self.radial_orders <= int(max_radial_order)).astype(np.float32)
+            act_mask: torch.Tensor | None = torch.as_tensor(act_np, dtype=self.modes.dtype, device=self.device)
+        else:
+            act_mask = None
+        obj_orig = self._total_objective(lam_modes=lam_modes, active_mask=act_mask)
         saved_adr = self.adr_vec
         saved_obj = self.obj.clone()
         saved_pyx = self.point_yx
@@ -1106,10 +1134,10 @@ class PatchMFBD:
             self.fit_wavefronts(n_steps=adam_steps, lr_modes=lr_modes, lr_shift=lr_shift,
                                 lam_modes=lam_modes, fit_modes=True, max_radial_order=max_radial_order)
             if self.r0_mm is not None:
-                self._twin_basin_check()
+                self._twin_basin_check(active_mask=act_mask)
             self._update_point_flux()
 
-        if self.chi2() >= chi2_orig:
+        if self._total_objective(lam_modes=lam_modes, active_mask=act_mask) >= obj_orig:
             self.adr_vec = saved_adr
             self.obj = saved_obj
             self.point_yx = saved_pyx

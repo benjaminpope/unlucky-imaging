@@ -82,7 +82,17 @@ def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 
     even_npz, odd_npz = pathlib.Path(even_npz), pathlib.Path(odd_npz)
     out_dir = pathlib.Path(out_dir) if out_dir else even_npz.parent
     e, o = np.load(even_npz), np.load(odd_npz)
-    A, B = e[key], o[key]
+    for d_npz in (e, o):
+        if 'object_mode' in d_npz:
+            om = str(d_npz['object_mode'].item() if np.ndim(d_npz['object_mode']) == 0 else d_npz['object_mode'])
+            if om == 'point':
+                raise ValueError(
+                    "compare_halves cannot be used on object_mode='point' outputs because a frozen "
+                    "delta-impulse prior fixes the spatial spectrum a priori; deconvolve with "
+                    "object_mode='positive' or 'unconstrained' for empirical FRC checks"
+                )
+    A = np.asarray(e[key], dtype=np.float64)
+    B_raw = np.asarray(o[key], dtype=np.float64)
     s = int(e['oversample']) if 'oversample' in e else max(1, A.shape[-2] // e['mean'].shape[-2])
     cut = np.asarray(e['cutoff_cycles_per_px'], float)
     cut_max = np.asarray(e['cutoff_max_cycles_per_px'], float) if 'cutoff_max_cycles_per_px' in e else cut
@@ -102,12 +112,36 @@ def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 
             x0 = max(0, min(cx - min_w // 2, wf - min_w))
             x1 = x0 + min_w
 
+    # Remove the arbitrary 2-DoF global translation gauge between independent blind halves
+    from scipy.ndimage import binary_dilation
+    from .align import measure_shift, shift_image
+
+    ref_2d = np.asarray(e['target'], np.float64).mean(0)[y0:y1, x0:x1] if 'target' in e else A.mean(0)[y0:y1, x0:x1]
+    mov_2d = np.asarray(o['target'], np.float64).mean(0)[y0:y1, x0:x1] if 'target' in o else B_raw.mean(0)[y0:y1, x0:x1]
+    dy_fine = dx_fine = 0.0
+    if float(np.ptp(ref_2d)) > 1e-12 and float(np.ptp(mov_2d)) > 1e-12:
+        reg_mask = ref_2d > (float(ref_2d.min()) + 0.05 * float(np.ptp(ref_2d)))
+        reg_mask = binary_dilation(reg_mask, iterations=max(4, 2 * s))
+        if int(reg_mask.sum()) < 16:
+            reg_mask = np.ones_like(ref_2d, dtype=bool)
+        try:
+            dy_fine, dx_fine = measure_shift(mov_2d, ref_2d, reg_mask, max_shift=max(8, 4 * s))
+        except np.linalg.LinAlgError:
+            dy_fine = dx_fine = 0.0
+        if not (np.isfinite(dy_fine) and np.isfinite(dx_fine)) or max(abs(dy_fine), abs(dx_fine)) > max(8, 4 * s):
+            dy_fine = dx_fine = 0.0
+    if abs(dy_fine) > 1e-6 or abs(dx_fine) > 1e-6:
+        B = np.stack([shift_image(B_raw[c], -dy_fine, -dx_fine) for c in range(B_raw.shape[0])])
+    else:
+        B = B_raw
+
     curves = {}
     summary = {
         'key': key,
         'threshold': threshold,
         'oversample': s,
         'box_yx': [int(y0), int(y1), int(x0), int(x1)],
+        'alignment_shift_yx_px': [round(float(dy_fine) / s, 5), round(float(dx_fine) / s, 5)],
         'channels': {},
     }
     for c, name in enumerate(names):

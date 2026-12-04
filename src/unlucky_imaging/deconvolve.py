@@ -182,13 +182,27 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
             bandpass = h_filt
 
     H_stack, W_stack = int(stack.shape[1]), int(stack.shape[2])
+    patch, stride, border = int(patch), int(stride), int(border)
     if huntsman_meta is not None and patch > min(H_stack, W_stack):
-        patch = min(patch, H_stack, W_stack)
+        orig_patch = patch
+        patch = min(orig_patch, H_stack, W_stack)
         if bayer:
             patch = (patch // 2) * 2
-        stride = min(stride, max(1, (patch // 2 // 2 * 2) if bayer else patch // 2))
-        border = min(border, max(1, patch // 6))
+        border = min(border, max(1 if patch >= 4 else 0, round(border * patch / max(orig_patch, 1))),
+                     max(0, (patch - 1) // 2))
+        max_interior = max(1, patch - 2 * border)
+        raw_stride = max(1, min(round(stride * patch / max(orig_patch, 1)), max_interior))
+        stride = max(2, (raw_stride // 2) * 2) if bayer else raw_stride
 
+    if patch < 1 or stride < 1 or border < 0:
+        raise ValueError(f'patch ({patch}) and stride ({stride}) must be >= 1 and border ({border}) >= 0')
+    if 2 * border >= patch:
+        raise ValueError(f'2 * border ({2 * border}) must be < patch ({patch}) so the patch interior is non-empty')
+    if (H_stack > patch or W_stack > patch) and stride > patch - 2 * border:
+        raise ValueError(
+            f'stride ({stride}) must be <= patch - 2 * border ({patch - 2 * border}) on multi-patch '
+            f'{H_stack}x{W_stack} stacks so raised-cosine blend weights overlap without zero-weight seams'
+        )
     if bayer and (patch % 2 or stride % 2):
         raise ValueError('patch and stride must be even for a color camera (keeps the Bayer pattern)')
 
@@ -260,9 +274,9 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
 
     adr_vec = _resolve_adr_vector(adr, bayer, fill, pilot_bands, telescope.pixel_scale_arcsec,
                                   z_deg, dispersion_deg, pressure_hpa, temp_c)
-    z_eff = min(math.degrees(math.atan(math.hypot(*adr_vec))), 88.99) if adr_vec is not None else z_deg
+    z_eff = min(math.degrees(math.atan(math.hypot(*adr_vec))), 88.99) if adr_vec is not None else 0.0
     if fit_adr and n_wavelengths == 'auto':
-        z_eff = max(z_eff, 60.0)
+        z_eff = max(z_eff, z_deg, 60.0)
     bands = (pilot_bands if z_eff == 0.0 else
              resolve_bandpass(bandpass=bandpass, wavelengths_nm=wavelengths_nm, camera=meta['camera'],
                               n_wavelengths=n_wavelengths, sed=sed, aperture_mm=telescope.aperture_mm,
@@ -380,6 +394,7 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
 
     rows = []
     wf_records = []
+    best_r0_flux = -math.inf
     t_start = time.time()
     for n, (y, x) in enumerate(active):
         t0 = time.time()
@@ -435,15 +450,16 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
                 alpha=dec.alpha.detach().cpu().numpy(),
                 b=dec.b.detach().cpu().numpy(),
             ))
-            if params['r0_estimate'] is None:
-                cal_cols = [i for i, j in enumerate(dec.js) if 5 <= j <= 10]
-                if cal_cols:
-                    dyn_arr = (dec.modes_dynamic if r0_mm is not None
-                               else (dec.modes - dec.modes.mean(dim=0, keepdim=True))).detach().cpu().to(torch.float64).numpy()
-                    if not np.all(np.isfinite(dyn_arr)):
-                        raise ValueError('fitted dynamic Zernike modes contain non-finite values')
-                    if float(np.sum(np.var(dyn_arr[:, cal_cols], axis=0, ddof=1))) > 0.0:
-                        params['r0_estimate'] = dec.estimate_r0()
+            cal_cols = [i for i, j in enumerate(dec.js) if 5 <= j <= 10]
+            if cal_cols:
+                dyn_arr = (dec.modes_dynamic if r0_mm is not None
+                           else (dec.modes - dec.modes.mean(dim=0, keepdim=True))).detach().cpu().to(torch.float64).numpy()
+                if not np.all(np.isfinite(dyn_arr)):
+                    raise ValueError('fitted dynamic Zernike modes contain non-finite values')
+                patch_flux = float(lum[y:y + patch, x:x + patch].mean())
+                if float(np.sum(np.var(dyn_arr[:, cal_cols], axis=0, ddof=1))) > 0.0 and patch_flux > best_r0_flux:
+                    best_r0_flux = patch_flux
+                    params['r0_estimate'] = dict(dec.estimate_r0(), patch_yx=[int(y), int(x)])
 
         diag['chi2_history'].append(hist)
         diag['patch_yx'].append((y, x))
@@ -477,7 +493,7 @@ def _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, ela
     fill_fine = fill if s_eff == 1 else np.repeat(np.repeat(fill, s_eff, axis=-2), s_eff, axis=-1)
     planet_fine = planet if s_eff == 1 else np.repeat(np.repeat(planet, s_eff, axis=0), s_eff, axis=1)
 
-    alpha = np.where(w_all > 1e-6, w_act / np.maximum(w_all, 1e-12), 0.0)
+    alpha = np.where(w_all > 1e-11, w_act / np.maximum(w_all, 1e-12), 0.0)
     norm_fine = np.maximum(w_act, 1e-12)
     norm_nat = np.maximum(w_act_nat, 1e-12)
     target = alpha * acc['t'] / norm_fine + (1 - alpha) * fill_fine
@@ -504,6 +520,7 @@ def _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, ela
         target=target.astype(np.float32), object=obj.astype(np.float32),
         mean=fill.astype(np.float32), alpha=alpha.astype(np.float32), frames=idx,
         oversample=np.int64(s_eff),
+        object_mode=np.asarray(params['object_mode']),
         wavelengths_nm=np.asarray(params['wavelengths_nm']),
         cutoff_cycles_per_px=np.asarray(params['cutoff_cycles_per_px']),
         cutoff_max_cycles_per_px=np.asarray(params['cutoff_max_cycles_per_px']),

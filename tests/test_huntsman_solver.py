@@ -618,10 +618,17 @@ def test_cli_huntsman_zip_pipeline_and_block_frc(tmp_path):
     sim = PatchMFBD(np.zeros((K, 24, 24), np.float32), np.ones((1, 24, 24), np.float32),
                     tel, bands=preset_bands('sloan_r', n_wavelengths=3), j_max=10,
                     border=3, oversample=4, object_mode='point', device='cpu')
-    star = sim.place_point_object(cy_nat=12.0, cx_nat=12.0, flux_per_channel=[620.0])
-    L_n = noll_cholesky(sim.js, d_over_r0=tel.aperture_mm / 34.0)
+    star = sim.place_point_object(cy_nat=12.15, cx_nat=11.85, flux_per_channel=[850.0])
+    L_n = noll_cholesky(sim.js, d_over_r0=tel.aperture_mm / 42.0)
     modes_t = torch.tensor(rng.standard_normal((K, len(sim.js))) @ L_n.T, dtype=torch.float32)
-    shifts_t = torch.tensor(rng.normal(0.0, 0.5, size=(K, 2)), dtype=torch.float32)
+    # Include slow inter-block tip-tilt drift (~0.25 px offset between even and odd 9-frame blocks)
+    # to verify compare_halves removes the 2-DoF translation gauge before computing block-FRC!
+    block_drift_y = 0.14 * np.where((np.arange(K) // 9) % 2 == 0, -1.0, 1.0)
+    block_drift_x = 0.11 * np.where((np.arange(K) // 9) % 2 == 0, 1.0, -1.0)
+    shifts_np = rng.normal(0.0, 0.35, size=(K, 2))
+    shifts_np[:, 0] += block_drift_y
+    shifts_np[:, 1] += block_drift_x
+    shifts_t = torch.tensor(shifts_np, dtype=torch.float32)
     with torch.no_grad():
         psf_patches = sim._bin_to_native(
             torch.fft.ifft2(sim.otf(modes_t, shifts_t) * torch.fft.fft2(star)[None]).real
@@ -668,9 +675,9 @@ def test_cli_huntsman_zip_pipeline_and_block_frc(tmp_path):
         '--target-mode', 'star',
         '--sed', 'antares',
         '--object-mode', 'positive',
-        '--r0-mm', '34',
+        '--r0-mm', '42',
         '--jmax', '10',
-        '--outer', '2',
+        '--outer', '5',
         '--frc',
         '--block-size', '9',
         '--device', 'cpu',
@@ -680,6 +687,7 @@ def test_cli_huntsman_zip_pipeline_and_block_frc(tmp_path):
     assert summary['oversample'] == 4
     assert summary['object_mode'] == 'positive'
     assert summary['block_size'] == 9
+    assert summary['patch'] == 24 and summary['border'] == 3 and summary['stride'] == 12
     assert summary['bands'][0]['name'] == 'sloan_r'  # auto-mapped from SharpCap 'r_2' via FILTER_MAP!
     assert summary['r0_estimate'] is not None
     assert (workdir / 'mfbd_wavefronts.npz').exists()
@@ -690,9 +698,12 @@ def test_cli_huntsman_zip_pipeline_and_block_frc(tmp_path):
     assert out_npz['mean'].shape == (1, 24, 24)
     assert out_npz['target'].shape == (1, 96, 96)
     assert int(out_npz['oversample']) == 4
+    assert str(out_npz['object_mode']) == 'positive'
 
     frc_json = json.loads((workdir / 'frc.json').read_text())
     assert frc_json['oversample'] == 4
+    assert 'alignment_shift_yx_px' in frc_json
+    assert frc_json['channels']['mono']['f_full'] > 0.5  # super-resolved past 0.5 cyc/px native Nyquist!
     assert (workdir / 'frc.png').exists()
     frc_lines = (workdir / 'frc.csv').read_text().strip().splitlines()[1:]
     max_freq_csv = max(float(line.split(',')[0]) for line in frc_lines)
@@ -884,6 +895,77 @@ def test_point_frc_guard_fit_adr_quadrature_sizing_and_explicit_target_cutoff(tm
                        object_mode='point', fit_adr=True, n_wavelengths='auto',
                        zenith_deg=0.0, j_max=10, n_outer=1, plots=False, device='cpu')
     assert len(s_adr['bands'][0]['wavelengths_nm']) >= 7
+
+    # 4. Standalone compare_halves and `unlucky-imaging frc` reject object_mode='point' .npz outputs
+    from unlucky_imaging.frc import compare_halves
+    pt_dir = tmp_path / 'prep_pt_standalone'
+    prepare_fits_run(fits_path, pt_dir, crop_size=20, mode='star')
+    deconvolve(pt_dir, Telescope.huntsman_70mm(), half='even', oversample='auto',
+               object_mode='point', j_max=6, n_outer=1, plots=False, device='cpu')
+    deconvolve(pt_dir, Telescope.huntsman_70mm(), half='odd', oversample='auto',
+               object_mode='point', j_max=6, n_outer=1, plots=False, device='cpu')
+    with pytest.raises(ValueError, match='point'):
+        compare_halves(pt_dir / 'mfbd_even.npz', pt_dir / 'mfbd_odd.npz', out_dir=pt_dir, plot=False)
+    with pytest.raises(SystemExit):
+        cli_main(['frc', str(pt_dir)])
+
+    # 5. CLI small --crop-size 16 and rectangular --crop-size 20x38 scale patch/stride/border seam-free,
+    #    and multi-patch r0_estimate selects the brightest patch rather than a dim raster-first patch
+    tiny_dir = tmp_path / 'cli_tiny16'
+    cli_main(['huntsman', str(fits_path), '-o', str(tiny_dir), '--preset', 'huntsman-70mm',
+              '--crop-size', '16', '--outer', '1', '--jmax', '6', '--device', 'cpu'])
+    tiny_sum = json.loads((tiny_dir / 'mfbd.json').read_text())
+    assert tiny_sum['patch'] == 16 and 2 * tiny_sum['border'] < 16
+
+    # Place a faint source in patch (0, 0) and a 5x brighter star on the right; --threshold -1 activates all 3 patches!
+    yy_r, xx_r = np.mgrid[0:48, 0:64]
+    faint = 25.0 * np.exp(-0.5 * ((yy_r - 24.0) ** 2 + (xx_r - 22.0) ** 2) / (1.7 ** 2))
+    bright = 130.0 * np.exp(-0.5 * ((yy_r - 24.0) ** 2 + (xx_r - 38.0) ** 2) / (1.7 ** 2))
+    rect_u8 = np.clip(
+        np.rint(90.0 + faint[None] + bright[None] + rng.normal(0.0, 1.1, size=(8, 48, 64))), 0, 255
+    ).astype(np.uint8)
+    rect_fits = tmp_path / 'rect_two_stars.fits'
+    rect_fits.write_bytes(_make_u8_fits_bytes(rect_u8, {'EGAIN': 59.62, 'OFFSET': 7, 'GAIN': 0, 'FILTER': 'lum'}))
+    rect_dir = tmp_path / 'cli_rect'
+    cli_main([
+        'huntsman', str(rect_fits), '-o', str(rect_dir), '--preset', 'huntsman-70mm',
+        '--crop-size', '20x38', '--target-mode', 'extended', '--r0-mm', '20',
+        '--threshold', '-1', '--outer', '2', '--jmax', '10', '--device', 'cpu',
+    ])
+    rect_sum = json.loads((rect_dir / 'mfbd.json').read_text())
+    assert rect_sum['stride'] <= rect_sum['patch'] - 2 * rect_sum['border']
+    assert rect_sum['patches_done'] == 3
+    # Patch (0, 0) ran first, yet r0_estimate selects the brightest patch on the right (x > 0)!
+    assert rect_sum['r0_estimate']['patch_yx'][1] > 0
+    rect_npz = np.load(rect_dir / 'mfbd.npz')
+    b_f = rect_sum['oversample'] * rect_sum['border']
+    assert float(rect_npz['alpha'][b_f:-b_f, b_f:-b_f].min()) > 0.99  # zero interior seams!
+
+    with pytest.raises(ValueError, match='stride'):
+        deconvolve(rect_dir, Telescope.huntsman_70mm(), patch=20, stride=18, border=4,
+                   oversample='auto', n_outer=1, plots=False, device='cpu')
+
+    # 6. CLI `prep` rejects uncalibrated non-ASI183 FITS without EGAIN and rejects --camera bayer on FITS
+    uncal_fits = tmp_path / 'uncal_generic.fits'
+    uncal_fits.write_bytes(_make_u8_fits_bytes(frames[:4], {'INSTRUME': 'OtherCam', 'EXPTIME': 0.002}))
+    with pytest.raises(SystemExit):
+        cli_main(['prep', str(uncal_fits), '-o', str(tmp_path / 'bad_uncal')])
+    with pytest.raises(SystemExit):
+        cli_main(['prep', str(fits_path), '-o', str(tmp_path / 'bad_bayer'), '--camera', 'bayer'])
+
+    # 7. _adr_basin_check respects max_radial_order and evaluates full Tobit + prior objective
+    dec_stage = PatchMFBD(
+        np.maximum(rng.normal(2.0, 2.5, size=(6, 16, 16)), -0.5).astype(np.float32),
+        np.ones((1, 16, 16), np.float32), Telescope.huntsman_200mm(),
+        bands=preset_bands('luminance', n_wavelengths=3), j_max=15, border=2,
+        oversample='auto', object_mode='point', r0_mm=35.0, floor_dn=-0.5, fit_adr=True, device='cpu',
+    )
+    dec_stage.adr_vec = (0.4, -0.3)
+    dec_stage._adr_basin_check(adam_steps=4, max_radial_order=3)
+    hi_cols = dec_stage.radial_orders > 3
+    assert dec_stage.z_dynamic is not None
+    assert float(dec_stage.z_dynamic[:, hi_cols].abs().max()) == 0.0
+    assert float(dec_stage.modes_static[hi_cols].abs().max()) == 0.0
 
 
 
