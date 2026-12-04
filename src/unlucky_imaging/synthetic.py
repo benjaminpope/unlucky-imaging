@@ -30,7 +30,7 @@ import numpy as np
 import scipy.fft as sfft
 
 from . import cfa, ser
-from .bandpass import ARCSEC, SpectralBand, ciddor_refractivity, resolve_bandpass
+from .bandpass import ARCSEC, SpectralBand, ciddor_refractivity, resolve_bandpass, validate_zenith_deg
 from .optics import Telescope, ideal_otf, polychromatic_ideal_otf
 
 SCREEN_DX_M = 2.5e-3     # sampling of the phase screen [m]; also the unit of wind_px_per_frame
@@ -270,11 +270,12 @@ def make_video(camera='bayer', n_frames=100, size=128, telescope=None, wavelengt
     else:
         pattern = None
     telescope = telescope or Telescope(235.0, 85.0, 0.1665)
+    z_deg = validate_zenith_deg(zenith_deg)
     if not 1 <= bit_depth <= 16 or sub_exposures < 1:
         raise ValueError('need 1 <= bit_depth <= 16 and sub_exposures >= 1')
 
     # Exact bit-identical upstream monochromatic path when neither bands nor ADR are requested
-    if bands is None and float(zenith_deg) == 0.0:
+    if bands is None and z_deg == 0.0:
         if wavelengths_nm is None:
             wavelengths_nm = (650, 530, 460) if bayer else (550,)
         wavelengths_nm = tuple(float(w) for w in wavelengths_nm)
@@ -337,7 +338,7 @@ def make_video(camera='bayer', n_frames=100, size=128, telescope=None, wavelengt
         truth_bands = tuple(SpectralBand.monochromatic(w) for w in wl_in)
     else:
         truth_bands = resolve_bandpass(bandpass=bands, camera=camera, n_wavelengths=n_truth_wavelengths,
-                                       sed=sed, aperture_mm=telescope.aperture_mm, zenith_deg=zenith_deg,
+                                       sed=sed, aperture_mm=telescope.aperture_mm, zenith_deg=z_deg,
                                        pressure_hpa=pressure_hpa, temp_c=temp_c)
 
     wavelengths_nm = tuple(b.effective_wavelength_nm for b in truth_bands)
@@ -346,7 +347,7 @@ def make_video(camera='bayer', n_frames=100, size=128, telescope=None, wavelengt
         raise ValueError('pixels too large: the optics pass frequencies above the pixel Nyquist limit '
                          f'(cutoff {telescope.cutoff(min_wl):.2f} cycles/px at {min_wl:g} nm)')
 
-    tan_z = float(adr_scale) * math.tan(math.radians(float(zenith_deg)))
+    tan_z = float(adr_scale) * math.tan(math.radians(z_deg))
     psi = math.radians(float(dispersion_deg))
     adr_vec = (tan_z * math.cos(psi), tan_z * math.sin(psi)) if abs(tan_z) > 0.0 else None
 

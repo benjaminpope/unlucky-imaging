@@ -45,7 +45,7 @@ import torch
 
 from . import __version__
 from .align import align_channels
-from .bandpass import ARCSEC, ciddor_refractivity, resolve_bandpass
+from .bandpass import ARCSEC, ciddor_refractivity, resolve_bandpass, validate_zenith_deg
 from .cfa import bilinear_demosaic, channel_masks
 from .optics import Telescope
 from .solver import PatchMFBD, estimate_shifts, select_device
@@ -127,6 +127,7 @@ def estimate_bayer_adr_vector(fill, bands, pixel_scale_arcsec: float,
 
 def _resolve_adr_vector(adr, bayer, fill, bands, pixel_scale_arcsec, zenith_deg, dispersion_deg,
                         pressure_hpa, temp_c):
+    z_deg = validate_zenith_deg(zenith_deg)
     if adr in ('off', None, False):
         return None
     if isinstance(adr, (tuple, list, np.ndarray)):
@@ -136,8 +137,8 @@ def _resolve_adr_vector(adr, bayer, fill, bands, pixel_scale_arcsec, zenith_deg,
         return float(v[0]), float(v[1])
     mode = str(adr).strip().lower()
     if mode == 'geometry':
-        if float(zenith_deg) > 0.0:
-            tan_z = math.tan(math.radians(float(zenith_deg)))
+        if z_deg > 0.0:
+            tan_z = math.tan(math.radians(z_deg))
             psi = math.radians(float(dispersion_deg))
             return tan_z * math.cos(psi), tan_z * math.sin(psi)
         return None
@@ -145,8 +146,8 @@ def _resolve_adr_vector(adr, bayer, fill, bands, pixel_scale_arcsec, zenith_deg,
         if bayer:
             return estimate_bayer_adr_vector(fill, bands, pixel_scale_arcsec,
                                              pressure_hpa=pressure_hpa, temp_c=temp_c)
-        if float(zenith_deg) > 0.0:
-            tan_z = math.tan(math.radians(float(zenith_deg)))
+        if z_deg > 0.0:
+            tan_z = math.tan(math.radians(z_deg))
             psi = math.radians(float(dispersion_deg))
             return tan_z * math.cos(psi), tan_z * math.sin(psi)
         return None

@@ -391,6 +391,61 @@ def test_polychromatic_adr_otf_gradcheck_float64():
     assert float(torch.linalg.norm(g_modes_exact - g_modes_wrong) / torch.linalg.norm(g_modes_exact)) > 0.02
 
 
+def test_heterogeneous_band_node_counts_no_nan_and_gradcheck():
+    # Regression test: at high zenith angle (z = 65 deg), auto M_c produces heterogeneous
+    # node counts across R, G, B (e.g. M = [5, 11, 11]); inactive q >= M_c slots must never
+    # trigger 0 / 0 = NaN in forward otf(), solve_object(), fit_wavefronts(), or float64 gradcheck.
+    rng = np.random.default_rng(41)
+    bands_het = preset_bands('bayer_starvis', n_wavelengths='auto', aperture_mm=235.0, zenith_deg=65.0)
+    lengths = [len(b.wavelengths_nm) for b in bands_het]
+    assert min(lengths) < max(lengths)  # genuinely heterogeneous M_c < self.M
+
+    K, N = 2, 24
+    masks = channel_masks('RGGB', (N, N))
+    frames = rng.uniform(8.0, 90.0, size=(K, N, N)).astype(np.float32)
+    dec = PatchMFBD(frames, masks, TEL, bands=bands_het, j_max=7, border=4,
+                    adr_vec=(1.55, -0.85), device='cpu')
+
+    h32 = dec.otf(dec.modes, dec.shifts)
+    assert torch.isfinite(h32).all()
+    dec.solve_object(n_iter=4)
+    assert torch.isfinite(dec.obj).all()
+    loss_val = dec.fit_wavefronts(n_steps=2, fit_modes=True)
+    assert math.isfinite(loss_val)
+    assert torch.isfinite(dec.modes).all() and torch.isfinite(dec.shifts).all()
+
+    modes64 = torch.tensor(rng.normal(0.1, 0.3, size=(K, len(dec.js))),
+                           dtype=torch.float64, requires_grad=True)
+    shifts64 = torch.tensor([[0.22, -0.35], [-0.18, 0.41]],
+                            dtype=torch.float64, requires_grad=True)
+    obj_ft64 = torch.fft.fft2(torch.tensor(rng.uniform(1.0, 30.0, size=(3, N, N)), dtype=torch.float64))
+    data64 = torch.tensor(rng.uniform(0.5, 25.0, size=(K, 3, N, N)), dtype=torch.float64)
+
+    def het_loss(m, s):
+        pred = torch.fft.ifft2(dec.otf(m, s) * obj_ft64[None]).real
+        return 0.5 * ((pred - data64) ** 2).mean()
+
+    assert torch.autograd.gradcheck(het_loss, (modes64, shifts64), eps=1e-6, atol=1e-8, rtol=1e-6)
+
+
+@pytest.mark.parametrize('bad_z', [-5.0, -0.01, 89.0, 90.0, 120.0, float('nan'), float('inf')])
+def test_zenith_angle_bounds_validation(bad_z):
+    lam = np.linspace(500.0, 650.0, 151)
+    thr = np.ones_like(lam)
+    band = SpectralBand.monochromatic(550.0)
+    with pytest.raises(ValueError, match='zenith_deg'):
+        auto_n_wavelengths(lam, thr, zenith_deg=bad_z)
+    with pytest.raises(ValueError, match='zenith_deg'):
+        adr_shifts_arcsec(band, zenith_deg=bad_z)
+    with pytest.raises(ValueError, match='zenith_deg'):
+        preset_bands('sloan_r', zenith_deg=bad_z)
+    with pytest.raises(ValueError, match='zenith_deg'):
+        make_video('mono', n_frames=1, size=32, zenith_deg=bad_z)
+    if math.isfinite(bad_z):
+        with pytest.raises(SystemExit):
+            cli_main(['synthetic', 'out.ser', '--zenith-angle', str(bad_z)])
+
+
 # ---------------------------------------------------------------------------
 # 4. Bayer ADR Estimation & Mars Polar-Cap Non-Collinearity Guard
 # ---------------------------------------------------------------------------

@@ -283,16 +283,20 @@ class PatchMFBD:
 
         psf_poly = None
         for q in range(self.M):
-            w_q = w_mat[:, q]
-            if float(w_q.max()) <= 0.0:
+            w_np_q = self._band_weights_np[:, q]
+            if w_np_q.max() <= 0.0:
                 continue
+            w_q = w_mat[:, q]
             phase = torch.einsum('kj,cjxy->kcxy', modes, basis[:, q]) * p_scale[:, q][None, :, None, None]
             if self.adr_vec is not None:
                 dn_q = dn_mat[:, q][None, :, None, None]
                 phase = phase - (2.0 * math.pi / self.N) * dn_q * (self.adr_vec[0] * uy + self.adr_vec[1] * ux)
             field = pupil[:, q][None] * torch.exp(1j * phase)
             psf_q = torch.fft.ifft2(field).abs() ** 2
-            psf_q = psf_q / psf_q.sum(dim=(-2, -1), keepdim=True)
+            denom = psf_q.sum(dim=(-2, -1), keepdim=True)
+            if w_np_q.min() <= 0.0:
+                denom = denom.clamp_min(1e-12)
+            psf_q = psf_q / denom
             term = psf_q if self.M == 1 else w_q[None, :, None, None] * psf_q
             psf_poly = term if psf_poly is None else psf_poly + term
 

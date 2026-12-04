@@ -146,9 +146,18 @@ def stieltjes_wavenumber_quadrature(lam_nm, throughput, n_nodes: int) -> tuple[n
     return lam_nodes[order], weights[order]
 
 
+def validate_zenith_deg(zenith_deg: float) -> float:
+    """Validate that zenith distance z is finite and satisfies 0 <= z < 89 degrees."""
+    z = float(zenith_deg)
+    if not math.isfinite(z) or not (0.0 <= z < 89.0):
+        raise ValueError(f'zenith_deg must satisfy 0 <= zenith_deg < 89 degrees, got {zenith_deg!r}')
+    return z
+
+
 def auto_n_wavelengths(lam_nm, throughput, aperture_mm: float | None = None, zenith_deg: float = 0.0,
                        pressure_hpa: float = 1006.0, temp_c: float = 20.0) -> int:
     """Automatic quadrature node count M_auto in [1, 11] preventing outer Airy ringing and ADR beading."""
+    z_deg = validate_zenith_deg(zenith_deg)
     lam = np.asarray(lam_nm, dtype=np.float64).ravel()
     w_raw = np.maximum(np.asarray(throughput, dtype=np.float64).ravel(), 0.0)
     if lam.size <= 1:
@@ -172,13 +181,13 @@ def auto_n_wavelengths(lam_nm, throughput, aperture_mm: float | None = None, zen
     m_bw = 1 if frac_bw < 0.03 else int(math.ceil(14.5 * frac_bw)) + 1
 
     m_adr = 1
-    if abs(float(zenith_deg)) > 0.0:
+    if z_deg > 0.0:
         cdf = np.cumsum(pmf)
         lam_lo = float(lam[np.searchsorted(cdf, 0.02)])
         lam_hi = float(lam[min(np.searchsorted(cdf, 0.98), lam.size - 1)])
         dn = abs(ciddor_refractivity(lam_lo, pressure_hpa, temp_c)
                  - ciddor_refractivity(lam_hi, pressure_hpa, temp_c))
-        dtheta_adr_rad = dn * abs(math.tan(math.radians(float(zenith_deg))))
+        dtheta_adr_rad = dn * math.tan(math.radians(z_deg))
         d_m = (float(aperture_mm) if aperture_mm is not None else 200.0) * 1e-3
         airy_rad = (lam_lo * 1e-9) / d_m
         ratio = 2.0 * dtheta_adr_rad / airy_rad
@@ -290,9 +299,10 @@ class SpectralBand:
 def adr_shifts_arcsec(band: SpectralBand, zenith_deg: float, pressure_hpa: float = 1006.0,
                       temp_c: float = 20.0) -> np.ndarray:
     """Intra-band atmospheric dispersion shifts (arcsec toward zenith) relative to band centroid."""
+    z_deg = validate_zenith_deg(zenith_deg)
     n_q = ciddor_refractivity(band.wavelengths_nm, pressure_hpa=pressure_hpa, temp_c=temp_c)
     n_bar = float(np.sum(np.asarray(band.weights, dtype=np.float64) * n_q))
-    return (n_q - n_bar) * math.tan(math.radians(float(zenith_deg))) / ARCSEC
+    return (n_q - n_bar) * math.tan(math.radians(z_deg)) / ARCSEC
 
 
 def imx183_mono_qe(lam_nm, include_ar_window: bool = True) -> np.ndarray:
@@ -474,6 +484,7 @@ def resolve_bandpass(bandpass=None, wavelengths_nm=None, camera: str = 'bayer',
                      aperture_mm: float | None = None, zenith_deg: float = 0.0,
                      pressure_hpa: float = 1006.0, temp_c: float = 20.0) -> tuple[SpectralBand, ...]:
     """Resolve user-supplied bandpass / wavelengths_nm options into a tuple of C SpectralBand(s)."""
+    z_deg = validate_zenith_deg(zenith_deg)
     n_ch = 3 if camera == 'bayer' else 1
     if bandpass is not None and wavelengths_nm is not None:
         raise ValueError('give either wavelengths_nm or bandpass, not both')
@@ -500,13 +511,13 @@ def resolve_bandpass(bandpass=None, wavelengths_nm=None, camera: str = 'bayer',
         key = bp_str.strip().lower()
         if key in PRESET_NAMES or key in _PRESET_ALIASES:
             res = preset_bands(key, n_wavelengths=n_wavelengths, sed=sed, aperture_mm=aperture_mm,
-                               zenith_deg=zenith_deg, pressure_hpa=pressure_hpa, temp_c=temp_c)
+                               zenith_deg=z_deg, pressure_hpa=pressure_hpa, temp_c=temp_c)
             out = res if isinstance(res, tuple) else (res,)
         else:
             p = pathlib.Path(bp_str)
             if p.is_file():
                 out = (SpectralBand.from_file(p, n_wavelengths=n_wavelengths, sed=sed,
-                                              aperture_mm=aperture_mm, zenith_deg=zenith_deg,
+                                              aperture_mm=aperture_mm, zenith_deg=z_deg,
                                               pressure_hpa=pressure_hpa, temp_c=temp_c),)
             else:
                 raise ValueError(f'unknown bandpass preset or missing file: {bandpass!r}')

@@ -55,6 +55,16 @@ def _sed(text):
     return val
 
 
+def _zenith_angle(text):
+    try:
+        z = float(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'invalid --zenith-angle {text!r}') from exc
+    if not (0.0 <= z < 89.0):
+        raise argparse.ArgumentTypeError(f'--zenith-angle must satisfy 0 <= z < 89 deg, got {z}')
+    return z
+
+
 # ---------------------------------------------------------------------------- argument groups
 def _add_prep_args(p):
     g = p.add_argument_group('frame selection and alignment')
@@ -97,8 +107,8 @@ def _add_deconv_args(p):
     g.add_argument('--adr', choices=['auto', 'geometry', 'off'], default='auto',
                    help='intra-band atmospheric dispersion model: auto (3-channel Ciddor fit on Bayer, '
                         'geometric when --zenith-angle > 0 on mono), geometry, or off (default: auto)')
-    g.add_argument('--zenith-angle', type=float, default=0.0,
-                   help='zenith angle z in degrees for atmospheric dispersion (default: 0)')
+    g.add_argument('--zenith-angle', type=_zenith_angle, default=0.0,
+                   help='zenith angle z in degrees (0 <= z < 89) for atmospheric dispersion (default: 0)')
     g.add_argument('--dispersion-angle', type=float, default=0.0,
                    help='zenith / dispersion direction angle in degrees on detector (0 = +y, 90 = +x; default: 0)')
     g.add_argument('--frames', type=int, help='use the N sharpest prepared frames (default: all)')
@@ -281,7 +291,8 @@ def build_parser():
     p.add_argument('--pixel-scale', type=float, default=0.1665, help='arcsec/px (default 0.1665)')
     p.add_argument('--bandpass', help='optional broadband preset or throughput CSV for polychromatic truth')
     p.add_argument('--sed', type=_sed, default='solar', help='source SED for broadband truth (default: solar)')
-    p.add_argument('--zenith-angle', type=float, default=0.0, help='zenith angle z in degrees for ADR (default: 0)')
+    p.add_argument('--zenith-angle', type=_zenith_angle, default=0.0,
+                   help='zenith angle z in degrees (0 <= z < 89) for ADR (default: 0)')
     p.add_argument('--dispersion-angle', type=float, default=0.0,
                    help='dispersion direction angle in degrees on detector (default: 0)')
     p.set_defaults(func=cmd_synthetic)
