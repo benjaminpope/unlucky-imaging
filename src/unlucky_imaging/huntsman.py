@@ -81,24 +81,47 @@ _ISO_TS_RE = re.compile(
 # ------------------------------------------------------------------------------ telescope presets
 def huntsman_400mm(f_number: float = 2.8) -> Telescope:
     """Canon EF 400mm f/2.8L IS II USM + ZWO ASI183MM Pro (2.4 um pixels, 1.2376 arcsec/px)."""
-    if f_number <= 0:
-        raise ValueError(f'f_number must be positive, got {f_number}')
-    aperture_mm = 142.857 if math.isclose(f_number, 2.8, rel_tol=1e-9) else 400.0 / float(f_number)
-    return Telescope(aperture_mm, 0.0, 1.2376)
+    return Telescope.huntsman_400mm(f_number=f_number)
 
 
 def huntsman_200mm(f_number: float = 2.8) -> Telescope:
     """Canon EF 200mm telephoto lens + ZWO ASI183MM Pro (2.4 um pixels, 2.4752 arcsec/px)."""
-    if f_number <= 0:
-        raise ValueError(f'f_number must be positive, got {f_number}')
-    return Telescope(200.0 / float(f_number), 0.0, 2.4752)
+    return Telescope.huntsman_200mm(f_number=f_number)
 
 
 def huntsman_70mm(f_number: float = 2.8) -> Telescope:
     """70mm telephoto lens + ZWO ASI183MM Pro (2.4 um pixels, 7.0719 arcsec/px)."""
-    if f_number <= 0:
-        raise ValueError(f'f_number must be positive, got {f_number}')
-    return Telescope(70.0 / float(f_number), 0.0, 7.0719)
+    return Telescope.huntsman_70mm(f_number=f_number)
+
+
+HUNTSMAN_PRESETS: dict[str, Any] = {
+    'huntsman-400mm': huntsman_400mm,
+    '400mm': huntsman_400mm,
+    'huntsman-200mm': huntsman_200mm,
+    '200mm': huntsman_200mm,
+    'huntsman-70mm': huntsman_70mm,
+    '70mm': huntsman_70mm,
+}
+
+
+def resolve_huntsman_preset(preset: str, f_number: float = 2.8) -> Telescope:
+    """Resolve a Huntsman lens preset name ('huntsman-400mm', 'huntsman-200mm', 'huntsman-70mm')."""
+    key = str(preset).strip().lower().replace('_', '-')
+    if key not in HUNTSMAN_PRESETS:
+        valid = ('huntsman-400mm', 'huntsman-200mm', 'huntsman-70mm')
+        raise ValueError(f'Unknown Huntsman telescope preset {preset!r}; choose from {valid}')
+    return HUNTSMAN_PRESETS[key](f_number=f_number)
+
+
+def is_fits_capture(source: str | Path) -> bool:
+    """Return True if `source` is a FITS file, `.zip` FITS archive, or directory containing FITS files."""
+    p = Path(source)
+    suf = p.suffix.lower()
+    if suf in (*_FITS_SUFFIXES, '.zip'):
+        return True
+    if p.is_dir():
+        return any(child.is_file() and _is_valid_fits_member(child.name) for child in p.iterdir())
+    return False
 
 
 def normalize_filter_name(raw_filter: str | None) -> str | None:
@@ -1405,12 +1428,147 @@ def block_interleaved_indices(n_frames: int, block_size: int = 25) -> tuple[np.n
     return even_idx, odd_idx
 
 
+def run_huntsman(
+    source: str | Path,
+    workdir: str | Path,
+    telescope: Telescope | None = None,
+    *,
+    preset: str = 'huntsman-200mm',
+    f_number: float = 2.8,
+    run_prefix: str | None = None,
+    max_frames: int | None = None,
+    start_frame: int = 0,
+    n_frames: int | None = None,
+    crop_size: int | tuple[int, int] = 64,
+    mode: str = 'star',
+    sat_dilate: int = 0,
+    saturation_adu: float | None = None,
+    read_noise_e: float | None = None,
+    bandpass: Any = None,
+    wavelengths_nm: Any = None,
+    n_wavelengths: int | str = 'auto',
+    sed: str | float = 'solar',
+    adr: str = 'auto',
+    zenith_deg: float = 0.0,
+    dispersion_deg: float = 0.0,
+    pressure_hpa: float = 1006.0,
+    temp_c: float = 20.0,
+    oversample: int | str = 'auto',
+    object_mode: str = 'positive',
+    r0_mm: float | None = None,
+    lam_static: float = 0.4,
+    lam_temporal: float = 0.0,
+    fit_photometry: bool = False,
+    floor_dn: float | None = None,
+    tv_weight: float = 0.0,
+    fit_adr: bool = False,
+    patch: int | None = None,
+    stride: int | None = None,
+    border: int | None = None,
+    j_max: int = 21,
+    n_outer: int = 10,
+    cg_iter: int = 25,
+    mu: float = 1e-3,
+    target_aperture_mm: float | None = None,
+    signal_threshold: float = 0.1,
+    frc: bool = False,
+    block_size: int = 25,
+    device: str | None = None,
+    plots: bool = True,
+    tag: str = '',
+    log=print,
+) -> dict[str, Any]:
+    """End-to-end Huntsman FITS / `.zip` preparation, super-resolved MFBD, and optional block-FRC."""
+    from .deconvolve import deconvolve
+    from .frc import compare_halves
+
+    tel = telescope if telescope is not None else resolve_huntsman_preset(preset, f_number=f_number)
+    wd = Path(workdir)
+    prep_out = prepare_fits_run(
+        source,
+        wd,
+        crop_size=crop_size,
+        mode=mode,
+        run_prefix=run_prefix,
+        max_frames=max_frames,
+        start_frame=start_frame,
+        sat_dilate=sat_dilate,
+        saturation_adu=saturation_adu,
+        read_noise_e=read_noise_e,
+    )
+    crop_h, crop_w = prep_out['prep']['crop_size']
+    min_dim = min(int(crop_h), int(crop_w))
+    p_sz = min(64, min_dim) if patch is None else min(int(patch), min_dim)
+    s_sz = max(1, p_sz // 2) if stride is None else min(int(stride), max(1, p_sz))
+    b_sz = min(8, max(2, p_sz // 8)) if border is None else int(border)
+
+    eff_floor = floor_dn
+    if eff_floor is None:
+        fl_info = prep_out['prep']['huntsman']['floor_clipping']
+        if fl_info.get('is_clipped'):
+            eff_floor = float(fl_info['floor_value']) - float(prep_out['prep']['sky'][0])
+
+    deconv_kw = dict(
+        telescope=tel,
+        wavelengths_nm=wavelengths_nm,
+        bandpass=bandpass,
+        n_wavelengths=n_wavelengths,
+        sed=sed,
+        adr=adr,
+        zenith_deg=zenith_deg,
+        dispersion_deg=dispersion_deg,
+        pressure_hpa=pressure_hpa,
+        temp_c=temp_c,
+        n_frames=n_frames,
+        tag=tag,
+        patch=p_sz,
+        stride=s_sz,
+        border=b_sz,
+        j_max=j_max,
+        n_outer=n_outer,
+        cg_iter=cg_iter,
+        mu=mu,
+        target_aperture_mm=target_aperture_mm,
+        signal_threshold=signal_threshold,
+        device=device,
+        plots=plots,
+        oversample=oversample,
+        object_mode=object_mode,
+        r0_mm=r0_mm,
+        lam_static=lam_static,
+        lam_temporal=lam_temporal,
+        fit_photometry=fit_photometry,
+        floor_dn=eff_floor,
+        tv_weight=tv_weight,
+        fit_adr=fit_adr,
+        block_size=block_size,
+        log=log,
+    )
+    summary = deconvolve(wd, half='all', **deconv_kw)
+    if frc:
+        for half_name in ('even', 'odd'):
+            log(f'--- {half_name} frames (block_size={block_size}) ---')
+            deconvolve(wd, half=half_name, **deconv_kw)
+        frc_key = 'target' if object_mode == 'point' else 'object'
+        frc_summary = compare_halves(
+            wd / f'mfbd{tag}_even.npz',
+            wd / f'mfbd{tag}_odd.npz',
+            out_dir=wd,
+            key=frc_key,
+            plot=plots,
+            log=log,
+        )
+        summary['frc'] = frc_summary
+    return summary
+
+
 __all__ = [
     'ASI183_PIXEL_SIZE_UM',
     'ASI183NoiseModel',
     'FILTER_MAP',
     'FILTER_WAVELENGTH_NM',
     'FITSRun',
+    'HUNTSMAN_PRESETS',
     'asi183_noise_model',
     'block_interleaved_indices',
     'detect_floor_clipping',
@@ -1419,10 +1577,13 @@ __all__ = [
     'huntsman_70mm',
     'huntsman_200mm',
     'huntsman_400mm',
+    'is_fits_capture',
     'load_fits_run',
     'normalize_filter_name',
     'parse_sharpcap_settings',
     'prepare_fits_run',
+    'resolve_huntsman_preset',
+    'run_huntsman',
     'saturation_mask',
     'sigma_cube',
     'split_aspect_windows',

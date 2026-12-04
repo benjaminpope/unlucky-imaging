@@ -1,9 +1,10 @@
 """Command-line interface: `unlucky-imaging <command> ...` (or `python -m unlucky_imaging`).
 
 Commands
-  prep        score, select, align and crop the frames of a raw SER video; calibrate the noise
+  prep        score, select, align and crop the frames of a raw SER video or FITS capture
   deconvolve  multi-frame blind deconvolution of a prepared stack
   run         prep followed by deconvolve (optionally also the FRC resolution check)
+  huntsman    end-to-end Huntsman FITS / .zip preparation, super-resolved MFBD, and block-FRC
   frc         Fourier ring correlation between even- and odd-frame reconstructions
   plot        (re)draw the diagnostic figures of a deconvolution run
   export      write a planet-centred, cropped SER video (for stacking in other software)
@@ -14,6 +15,7 @@ import math
 import pathlib
 import sys
 
+from .huntsman import HUNTSMAN_PRESETS, is_fits_capture, prepare_fits_run, resolve_huntsman_preset, run_huntsman
 from .optics import Telescope
 
 
@@ -38,6 +40,29 @@ def _n_wavelengths(text):
     if n < 1:
         raise argparse.ArgumentTypeError('--n-wavelengths must be "auto" or an integer >= 1')
     return n
+
+
+def _oversample(text):
+    t = text.strip().lower()
+    if t == 'auto':
+        return 'auto'
+    try:
+        s = int(t)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError('--oversample must be "auto" or an integer >= 1') from exc
+    if s < 1:
+        raise argparse.ArgumentTypeError('--oversample must be >= 1')
+    return s
+
+
+def _block_size(text):
+    try:
+        b = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError('--block-size must be an integer >= 1') from exc
+    if b < 1:
+        raise argparse.ArgumentTypeError('--block-size must be >= 1')
+    return b
 
 
 def _sed(text):
@@ -99,8 +124,9 @@ def _temperature(text):
 # ---------------------------------------------------------------------------- argument groups
 def _add_prep_args(p):
     g = p.add_argument_group('frame selection and alignment')
-    g.add_argument('--keep', type=int, default=1000, help='number of sharpest frames to keep (default 1000)')
-    g.add_argument('--max-frames', type=int, help='only consider the first N frames of the video (quick tests)')
+    g.add_argument('--keep', type=int, default=1000, help='number of sharpest frames to keep on SER videos (default 1000)')
+    g.add_argument('--max-frames', type=int, help='only consider the first N frames of the capture (quick tests)')
+    g.add_argument('--start-frame', type=int, default=0, help='starting frame index for FITS runs (default 0)')
     g.add_argument('--camera', choices=['auto', 'mono', 'bayer'], default='auto',
                    help='sensor type; auto reads it from the SER header (default)')
     g.add_argument('--pattern', choices=['RGGB', 'GRBG', 'GBRG', 'BGGR'],
@@ -108,11 +134,23 @@ def _add_prep_args(p):
     g.add_argument('--byte-order', choices=['auto', 'header', 'little', 'big'], default='auto',
                    help='16-bit sample byte order; auto picks the interpretation that gives a smooth image')
     g.add_argument('--margin', type=int, default=24, help='sky margin around the planet in the crop, px (default 24)')
+    g.add_argument('--run-prefix', help='substring filter selecting a FITS run inside a directory or .zip archive')
+    g.add_argument('--crop-size', type=_size, default=(64, 64),
+                   help='crop size HxW (or N) in native pixels for FITS tracking (default 64)')
+    g.add_argument('--target-mode', choices=['star', 'extended'], default='star',
+                   help='target tracking mode for FITS captures: star or extended satellite (default: star)')
+    g.add_argument('--sat-dilate', type=int, default=0,
+                   help='pixels to dilate saturation mask on FITS captures (default: 0 for anti-blooming CMOS)')
 
 
-def _add_telescope_args(p):
-    g = p.add_argument_group('telescope and camera (required for deconvolution)')
-    g.add_argument('--aperture', type=float, required=True, help='clear aperture D in mm')
+def _add_telescope_args(p, default_preset=None):
+    g = p.add_argument_group('telescope and camera (give --preset or --aperture + scale)')
+    g.add_argument('--preset', choices=['huntsman-400mm', 'huntsman-200mm', 'huntsman-70mm'],
+                   default=default_preset,
+                   help='Huntsman Canon lens + ASI183MM preset (sets aperture, obstruction=0, pixel scale)')
+    g.add_argument('--f-number', type=float, default=2.8,
+                   help='focal ratio when using --preset (default: 2.8)')
+    g.add_argument('--aperture', type=float, required=False, help='clear aperture D in mm')
     g.add_argument('--obstruction', type=float, default=0.0,
                    help='central obstruction diameter in mm (0 for a refractor; default 0)')
     g.add_argument('--pixel-scale', type=float, help='image scale in arcsec per pixel')
@@ -121,23 +159,21 @@ def _add_telescope_args(p):
     g.add_argument('--pixel-size', type=float, help='camera pixel size in micrometres')
 
 
-def _add_deconv_args(p):
+def _add_deconv_args(p, huntsman_defaults: bool = False):
     g = p.add_argument_group('deconvolution')
     g.add_argument('--wavelengths', type=_floats,
                    help='monochromatic wavelength(s) in nm, comma separated: R,G,B for a color camera, '
                         'one value for monochrome (mutually exclusive with --bandpass)')
     g.add_argument('--bandpass',
                    help='broadband filter preset (bayer_starvis, sloan_r, sloan_g, sloan_i, zwo_g, zwo_r, zwo_b, '
-                        'luminance, halpha, sii, ir685) or path to a throughput CSV '
-                        '(default: bayer_starvis for color, 550 nm monochromatic for mono)')
+                        'luminance, halpha, sii, ir685) or path to a throughput CSV')
     g.add_argument('--n-wavelengths', type=_n_wavelengths, default='auto',
                    help='quadrature wavelengths per band: auto or integer >= 1 (default: auto)')
     g.add_argument('--sed', type=_sed, default='solar',
                    help='source spectrum for broadband weighting: solar, antares, achernar, vega, flat, '
                         'or Kelvin temperature (default: solar)')
     g.add_argument('--adr', choices=['auto', 'geometry', 'off'], default='auto',
-                   help='intra-band atmospheric dispersion model: auto (3-channel Ciddor fit on Bayer, '
-                        'geometric when --zenith-angle > 0 on mono), geometry, or off (default: auto)')
+                   help='intra-band atmospheric dispersion model: auto, geometry, or off (default: auto)')
     g.add_argument('--zenith-angle', type=_zenith_angle, default=0.0,
                    help='zenith angle z in degrees (0 <= z < 89) for atmospheric dispersion (default: 0)')
     g.add_argument('--dispersion-angle', type=_dispersion_angle, default=0.0,
@@ -146,42 +182,78 @@ def _add_deconv_args(p):
                    help='ambient dry-air pressure in hPa for Ciddor refractivity (default: 1006)')
     g.add_argument('--temperature', type=_temperature, default=20.0,
                    help='ambient air temperature in C for Ciddor refractivity (default: 20)')
-    g.add_argument('--frames', type=int, help='use the N sharpest prepared frames (default: all)')
-    g.add_argument('--outer', type=int, default=14, help='outer (object/wavefront) iterations (default 14)')
-    g.add_argument('--jmax', type=int, default=15, help='highest Zernike (Noll) index fitted (default 15)')
-    g.add_argument('--patch', type=int, default=64, help='patch size in px (default 64)')
-    g.add_argument('--stride', type=int, default=32, help='patch spacing in px (default 32)')
-    g.add_argument('--border', type=int, default=8, help='zero-weight patch border in px (default 8)')
+    g.add_argument('--oversample', type=_oversample, default='auto' if huntsman_defaults else 1,
+                   help='sub-pixel super-resolution factor s: auto or integer >= 1')
+    g.add_argument('--object-mode', choices=['unconstrained', 'positive', 'point'],
+                   default='positive' if huntsman_defaults else 'unconstrained',
+                   help='object solver mode: unconstrained PCG, positive ADMM, or frozen point source')
+    g.add_argument('--r0-mm', type=float,
+                   help='Fried parameter r0 in mm activating Cholesky-whitened Noll static+dynamic wavefront prior')
+    g.add_argument('--lam-static', type=float, default=0.4,
+                   help='L2 prior weight on shared static lens aberrations when --r0-mm is set (default: 0.4)')
+    g.add_argument('--lam-temporal', type=float, default=0.0,
+                   help='temporal continuity weight on dynamic whitened modes when --r0-mm is set (default: 0.0)')
+    g.add_argument('--fit-photometry', action='store_true',
+                   help='fit per-frame throughput alpha_k (mean=1) and sky pedestal b_k via centred float64 WLS')
+    g.add_argument('--floor-dn', type=float,
+                   help='sky-subtracted floor threshold activating exact left-censored Tobit NLL')
+    g.add_argument('--tv-weight', type=float, default=0.0,
+                   help='isotropic Huber total-variation weight in positive ADMM mode (default: 0)')
+    g.add_argument('--fit-adr', action='store_true',
+                   help='jointly fit intra-band atmospheric dispersion vector (point mode only)')
+    g.add_argument('--block-size', type=_block_size, default=25 if huntsman_defaults else 1,
+                   help='contiguous frame block size for speckle-decorrelated even/odd FRC splits')
+    g.add_argument('--frames', type=int, help='use the first/sharpest N prepared frames (default: all)')
+    g.add_argument('--outer', type=int, default=10 if huntsman_defaults else 14,
+                   help='outer (object/wavefront) iterations')
+    g.add_argument('--jmax', type=int, default=21 if huntsman_defaults else 15,
+                   help='highest Zernike (Noll) index fitted')
+    g.add_argument('--patch', type=int, default=64, help='patch size in native px (default 64)')
+    g.add_argument('--stride', type=int, default=32, help='patch spacing in native px (default 32)')
+    g.add_argument('--border', type=int, default=8, help='zero-weight patch border in native px (default 8)')
     g.add_argument('--mu', type=float, default=1e-3, help='regularisation strength (default 1e-3)')
     g.add_argument('--target-aperture', type=float,
                    help='aperture in mm of the ideal telescope the output is shown through (default: --aperture)')
     g.add_argument('--threshold', type=float, default=0.1,
                    help='patches fainter than this fraction of the brightest are left undeconvolved (default 0.1)')
     g.add_argument('--no-align-channels', dest='align', action='store_false',
-                   help='color cameras: keep the restored channels as fitted (default: align R and B to G '
-                        'with a rigid sub-pixel shift, removing atmospheric dispersion)')
+                   help='color cameras: keep the restored channels as fitted (default: align R and B to G)')
     g.add_argument('--device', help='torch device (cuda, mps, cpu); default: the fastest available')
     g.add_argument('--tag', default='', help='suffix for the output file names')
 
 
 def _telescope(args):
-    if args.pixel_scale:
-        return Telescope(args.aperture, args.obstruction, args.pixel_scale)
-    if args.focal_length and args.pixel_size:
-        return Telescope.from_focal_length(args.aperture, args.obstruction, args.focal_length, args.pixel_size)
-    sys.exit('error: give --pixel-scale, or both --focal-length and --pixel-size')
+    if args.aperture is not None:
+        if args.pixel_scale:
+            return Telescope(args.aperture, args.obstruction, args.pixel_scale)
+        if args.focal_length and args.pixel_size:
+            return Telescope.from_focal_length(args.aperture, args.obstruction, args.focal_length, args.pixel_size)
+        sys.exit('error: give --pixel-scale, or both --focal-length and --pixel-size')
+    if getattr(args, 'preset', None):
+        if args.preset not in HUNTSMAN_PRESETS:
+            sys.exit(f'error: unknown --preset {args.preset!r}')
+        return resolve_huntsman_preset(args.preset, f_number=args.f_number)
+    sys.exit('error: give --preset or --aperture (with --pixel-scale or --focal-length + --pixel-size)')
 
 
 def _deconv_kwargs(args):
     if args.wavelengths is not None and args.bandpass is not None:
         sys.exit('error: give either --wavelengths or --bandpass, not both')
-    return dict(telescope=_telescope(args), wavelengths_nm=args.wavelengths, bandpass=args.bandpass,
-                n_wavelengths=args.n_wavelengths, sed=args.sed, adr=args.adr,
-                zenith_deg=args.zenith_angle, dispersion_deg=args.dispersion_angle,
-                pressure_hpa=args.pressure, temp_c=args.temperature,
-                n_frames=args.frames, tag=args.tag, patch=args.patch, stride=args.stride, border=args.border,
-                j_max=args.jmax, n_outer=args.outer, mu=args.mu, target_aperture_mm=args.target_aperture,
-                signal_threshold=args.threshold, device=args.device, align=args.align, log=_log)
+    if args.fit_adr and args.object_mode != 'point':
+        sys.exit('error: --fit-adr requires --object-mode point')
+    return dict(
+        telescope=_telescope(args), wavelengths_nm=args.wavelengths, bandpass=args.bandpass,
+        n_wavelengths=args.n_wavelengths, sed=args.sed, adr=args.adr,
+        zenith_deg=args.zenith_angle, dispersion_deg=args.dispersion_angle,
+        pressure_hpa=args.pressure, temp_c=args.temperature,
+        oversample=args.oversample, object_mode=args.object_mode,
+        r0_mm=args.r0_mm, lam_static=args.lam_static, lam_temporal=args.lam_temporal,
+        fit_photometry=args.fit_photometry, floor_dn=args.floor_dn,
+        tv_weight=args.tv_weight, fit_adr=args.fit_adr, block_size=args.block_size,
+        n_frames=args.frames, tag=args.tag, patch=args.patch, stride=args.stride, border=args.border,
+        j_max=args.jmax, n_outer=args.outer, mu=args.mu, target_aperture_mm=args.target_aperture,
+        signal_threshold=args.threshold, device=args.device, align=args.align, log=_log,
+    )
 
 
 def _prep_kwargs(args):
@@ -189,10 +261,26 @@ def _prep_kwargs(args):
                 byte_order=args.byte_order, margin=args.margin, log=_log)
 
 
+def _run_prep_stage(args):
+    if is_fits_capture(args.capture):
+        prepare_fits_run(
+            args.capture,
+            args.workdir,
+            crop_size=args.crop_size,
+            mode=args.target_mode,
+            run_prefix=args.run_prefix,
+            max_frames=args.max_frames,
+            start_frame=args.start_frame,
+            sat_dilate=args.sat_dilate,
+        )
+    else:
+        from .prep import prepare
+        prepare(args.capture, args.workdir, **_prep_kwargs(args))
+
+
 # ---------------------------------------------------------------------------- commands
 def cmd_prep(args):
-    from .prep import prepare
-    prepare(args.capture, args.workdir, **_prep_kwargs(args))
+    _run_prep_stage(args)
 
 
 def cmd_deconvolve(args):
@@ -202,12 +290,62 @@ def cmd_deconvolve(args):
 
 def cmd_run(args):
     from .deconvolve import deconvolve
-    from .prep import prepare
-    kw = _deconv_kwargs(args)  # validate telescope flags before the long prep stage
-    prepare(args.capture, args.workdir, **_prep_kwargs(args))
+    kw = _deconv_kwargs(args)  # validate telescope flags before the prep stage
+    _run_prep_stage(args)
     deconvolve(args.workdir, half='all', **kw)
     if args.frc:
         _run_frc(args, kw)
+
+
+def cmd_huntsman(args):
+    if args.wavelengths is not None and args.bandpass is not None:
+        sys.exit('error: give either --wavelengths or --bandpass, not both')
+    if args.fit_adr and args.object_mode != 'point':
+        sys.exit('error: --fit-adr requires --object-mode point')
+    tel = _telescope(args)
+    run_huntsman(
+        args.capture,
+        args.workdir,
+        tel,
+        run_prefix=args.run_prefix,
+        max_frames=args.max_frames,
+        start_frame=args.start_frame,
+        n_frames=args.frames,
+        crop_size=args.crop_size,
+        mode=args.target_mode,
+        sat_dilate=args.sat_dilate,
+        bandpass=args.bandpass,
+        wavelengths_nm=args.wavelengths,
+        n_wavelengths=args.n_wavelengths,
+        sed=args.sed,
+        adr=args.adr,
+        zenith_deg=args.zenith_angle,
+        dispersion_deg=args.dispersion_angle,
+        pressure_hpa=args.pressure,
+        temp_c=args.temperature,
+        oversample=args.oversample,
+        object_mode=args.object_mode,
+        r0_mm=args.r0_mm,
+        lam_static=args.lam_static,
+        lam_temporal=args.lam_temporal,
+        fit_photometry=args.fit_photometry,
+        floor_dn=args.floor_dn,
+        tv_weight=args.tv_weight,
+        fit_adr=args.fit_adr,
+        patch=args.patch,
+        stride=args.stride,
+        border=args.border,
+        j_max=args.jmax,
+        n_outer=args.outer,
+        mu=args.mu,
+        target_aperture_mm=args.target_aperture,
+        signal_threshold=args.threshold,
+        frc=args.frc,
+        block_size=args.block_size,
+        device=args.device,
+        tag=args.tag,
+        log=_log,
+    )
 
 
 def _run_frc(args, kw):
@@ -217,7 +355,9 @@ def _run_frc(args, kw):
     for half in ('even', 'odd'):
         _log(f'--- {half} frames ---')
         deconvolve(wd, half=half, **kw)
-    compare_halves(wd / f'mfbd{args.tag}_even.npz', wd / f'mfbd{args.tag}_odd.npz', out_dir=wd, log=_log)
+    frc_key = 'target' if kw.get('object_mode') == 'point' else 'object'
+    compare_halves(wd / f'mfbd{args.tag}_even.npz', wd / f'mfbd{args.tag}_odd.npz',
+                   out_dir=wd, key=frc_key, log=_log)
 
 
 def cmd_frc(args):
@@ -268,12 +408,12 @@ def cmd_synthetic(args):
 # ---------------------------------------------------------------------------- parser
 def build_parser():
     ap = argparse.ArgumentParser(prog='unlucky-imaging',
-                                 description='Multi-frame blind deconvolution of planetary videos from amateur '
-                                             'monochrome and color (Bayer) cameras. See README.md.')
+                                 description='Multi-frame blind deconvolution of planetary and telephoto videos '
+                                             '(SER, FITS, or .zip) from monochrome and color (Bayer) cameras.')
     sub = ap.add_subparsers(dest='command', required=True, metavar='command')
 
     p = sub.add_parser('prep', help='select, align and crop frames; calibrate the noise')
-    p.add_argument('capture', help='raw SER video (monochrome or undebayered color)')
+    p.add_argument('capture', help='raw SER video, FITS cube/directory, or .zip FITS archive')
     p.add_argument('-o', '--workdir', required=True, help='output directory')
     _add_prep_args(p)
     p.set_defaults(func=cmd_prep)
@@ -287,7 +427,7 @@ def build_parser():
     p.set_defaults(func=cmd_deconvolve)
 
     p = sub.add_parser('run', help='prep + deconvolve in one go')
-    p.add_argument('capture', help='raw SER video (monochrome or undebayered color)')
+    p.add_argument('capture', help='raw SER video, FITS cube/directory, or .zip FITS archive')
     p.add_argument('-o', '--workdir', required=True, help='output directory')
     p.add_argument('--frc', action='store_true',
                    help='also deconvolve the even and odd frames separately and run the FRC check (about 2x the time)')
@@ -295,6 +435,16 @@ def build_parser():
     _add_telescope_args(p)
     _add_deconv_args(p)
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser('huntsman', help='Huntsman FITS/.zip tracking, super-resolved MFBD, and block-FRC')
+    p.add_argument('capture', help='FITS cube, FITS frame directory, or .zip archive')
+    p.add_argument('-o', '--workdir', required=True, help='output directory')
+    p.add_argument('--frc', action='store_true',
+                   help='run speckle-decorrelated block-interleaved FRC (--block-size 25 default)')
+    _add_prep_args(p)
+    _add_telescope_args(p, default_preset='huntsman-200mm')
+    _add_deconv_args(p, huntsman_defaults=True)
+    p.set_defaults(func=cmd_huntsman)
 
     p = sub.add_parser('frc', help='FRC resolution check between even/odd reconstructions')
     p.add_argument('workdir')

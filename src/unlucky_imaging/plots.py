@@ -3,13 +3,10 @@
 {stem}_comparison.png, 2 x 3 panels:
   top:    sharpest single frame | plain mean of the frames | MFBD target
   bottom: forward model of that frame | z-score residual (frame - model) / sigma | final chi^2/N per patch
-  The three top images and the model share one linear scale per color channel (1 = that
-  channel's 99.9th percentile on the MFBD planet; per channel so the raw camera color balance
-  doesn't tint the display, the TIFF itself is not balanced). The PSFs conserve flux, so equal
-  scales compare like with like.
-  color images are bilinearly demosaiced for display only, and the frame, mean and model get the
-  same channel shifts as the target, so the comparison isolates the deconvolution. The residual is
-  shown per raw pixel (all colors interleaved); grey = not deconvolved.
+  When `oversample > 1`, `target` has shape (C, s*H, s*W) and is displayed on the same native-pixel
+  coordinate extent as `frame0`, `mean`, and `model0`. If diffraction sharpening boosts the restored
+  peak by > 3x over the seeing-blurred mean (typical on point sources), `frame0`, `mean`, and
+  `model0` use the native stack's own 99.9th percentile scale so speckles remain clearly visible.
 {stem}_loss.png: raw chi^2/N after every object step against outer iteration, one line per patch
   and the median; and its fractional decrease per iteration (has the fit converged?).
 
@@ -30,15 +27,14 @@ def _rgb_or_mono(mosaic, pattern):
     return bilinear_demosaic(np.asarray(mosaic, np.float32), pattern).numpy()
 
 
-def _show(ax, img, scale, title):
-    """Show a (C, H, W) image on the common linear scale (one value per channel): RGB for C = 3,
-    grey for C = 1. Bicubic display interpolation hides the pixel grid; the residual and chi^2
-    panels stay nearest-neighbour (independent per-pixel values, tiles, NaN masks)."""
+def _show(ax, img, scale, title, extent=None):
+    """Show a (C, H, W) image on the given linear scale (one value per channel): RGB for C = 3,
+    grey for C = 1."""
     a = np.clip(np.asarray(img) / np.asarray(scale).reshape(-1, 1, 1), 0, 1)
     if a.shape[0] == 3:
-        h = ax.imshow(np.moveaxis(a, 0, -1), interpolation='bicubic')
+        h = ax.imshow(np.moveaxis(a, 0, -1), interpolation='bicubic', extent=extent)
     else:
-        h = ax.imshow(a[0], cmap='gray', vmin=0, vmax=1, interpolation='bicubic')
+        h = ax.imshow(a[0], cmap='gray', vmin=0, vmax=1, interpolation='bicubic', extent=extent)
     ax.set_title(title, fontsize=10)
     return h
 
@@ -56,11 +52,26 @@ def diagnostic_plots(out_dir, stem='mfbd', log=print):
     pattern = meta.get('pattern') if meta['camera'] == 'bayer' else None
     shifts = d['channel_shifts'] if 'channel_shifts' in d else None
     target, mean = d['target'], d['mean']
-    H, W = target.shape[-2:]
+    H, W = mean.shape[-2:]
+    Hf, Wf = target.shape[-2:]
+    s_ov = max(1, Hf // H)
+
     lum = mean.mean(0)
-    planet = lum > 0.1 * lum.max()
-    scale = np.array([float(np.percentile(t[planet], 99.9)) if planet.any() else float(t.max()) for t in target])
-    scale = np.where(scale > 0, scale, 1.0)
+    planet_nat = lum > 0.1 * lum.max()
+    planet_fine = np.repeat(np.repeat(planet_nat, s_ov, axis=0), s_ov, axis=1) if s_ov > 1 else planet_nat
+
+    scale_target = np.array([
+        float(np.percentile(t[planet_fine], 99.9)) if planet_fine.any() else float(t.max())
+        for t in target
+    ])
+    scale_target = np.where(scale_target > 0, scale_target, 1.0)
+
+    scale_mean = np.array([
+        float(np.percentile(m[planet_nat], 99.9)) if planet_nat.any() else float(m.max())
+        for m in mean
+    ])
+    scale_mean = np.where(scale_mean > 0, scale_mean, 1.0)
+    scale_nat = scale_mean if (s_ov > 1 and np.any(scale_target > 3.0 * scale_mean)) else scale_target
     written = []
 
     has_model = 'model0' in d
@@ -87,16 +98,21 @@ def diagnostic_plots(out_dir, stem='mfbd', log=print):
     fig_h = fig_w * (2 * H / (3 * W)) * 1.05 + 1.2
     fig, ax = plt.subplots(2, 3, figsize=(fig_w, fig_h), constrained_layout=True)
     n = meta['n_frames']
-    _show(ax[0, 0], disp_frame, scale, 'sharpest single frame' + (f' (video frame {vidx})' if vidx is not None else ''))
-    _show(ax[0, 1], disp_mean, scale, f'plain mean of {n} frames (no MFBD)')
-    _show(ax[0, 2], target, scale, f'MFBD target ({n} frames)')
+    target_ext = (-0.5, W - 0.5, H - 0.5, -0.5) if s_ov > 1 else None
+    _show(ax[0, 0], disp_frame, scale_nat,
+          'sharpest single frame' + (f' (video frame {vidx})' if vidx is not None else ''))
+    _show(ax[0, 1], disp_mean, scale_nat, f'plain mean of {n} frames (no MFBD)')
+    target_title = f'MFBD target ({n} frames' + (f', s={s_ov})' if s_ov > 1 else ')')
+    _show(ax[0, 2], target, scale_target, target_title, extent=target_ext)
     if has_model:
         valid = np.isfinite(model0)
-        disp_model = _rgb_or_mono(np.where(valid, model0, 0.0), pattern)
+        if 'valid_mask0' in d:
+            valid = valid & np.asarray(d['valid_mask0'], dtype=bool)
+        disp_model = _rgb_or_mono(np.where(np.isfinite(model0), model0, 0.0), pattern)
         if shifts is not None and shifts.any():
             disp_model, _ = align_channels(disp_model, shifts=shifts)
-        disp_model = np.where(valid[None], disp_model, np.nan)
-        _show(ax[1, 0], np.nan_to_num(disp_model), scale, 'MFBD forward model of that frame')
+        disp_model = np.where(np.isfinite(model0)[None], disp_model, np.nan)
+        _show(ax[1, 0], np.nan_to_num(disp_model), scale_nat, 'MFBD forward model of that frame')
         fig.colorbar(cm.ScalarMappable(norm=colors.Normalize(0, 1), cmap='gray'), ax=ax[1, 0], shrink=0.85,
                      label='linear intensity')
         z = np.where(valid, (frame0 - model0) / sigma0, np.nan)
@@ -109,12 +125,11 @@ def diagnostic_plots(out_dir, stem='mfbd', log=print):
         for a in ax[1, :2]:
             a.text(0.5, 0.5, 'not saved by this run\n(re-run deconvolve)', ha='center', va='center',
                    transform=a.transAxes)
-    # Shared color bar for the linear-scale images
     sm = cm.ScalarMappable(norm=colors.Normalize(0, 1), cmap='gray')
     fig.colorbar(sm, ax=[ax[0, 0], ax[0, 1], ax[0, 2]], shrink=0.85,
-                 label='linear, per channel (1 = 99.9th pct of planet)')
+                 label='linear, per channel (1 = 99.9th pct)')
 
-    # Final chi^2/N per patch, drawn as a stride-sized tile around each patch centre
+    # Final chi^2/N per patch, drawn as a stride-sized tile around each patch centre on native (H, W)
     tiles = np.full((H, W), np.nan)
     if 'patch_yx' in d and len(d['patch_yx']):
         chis = d['chi2_history'][:, -1]
@@ -130,8 +145,9 @@ def diagnostic_plots(out_dir, stem='mfbd', log=print):
         tiles[max(cy - s // 2, 0):cy + s // 2, max(cx - s // 2, 0):cx + s // 2] = c
     cmap = plt.get_cmap('viridis').with_extremes(bad='0.75')
     ht = ax[1, 2].imshow(tiles, cmap=cmap, interpolation='nearest')
-    ax[1, 2].contour(mean.mean(0), levels=[0.1 * float(np.percentile(mean.mean(0), 99.9))], colors='w',
-                     linewidths=0.8)
+    lvl = 0.1 * float(np.percentile(lum, 99.9))
+    if float(lum.min()) < lvl < float(lum.max()):
+        ax[1, 2].contour(lum, levels=[lvl], colors='w', linewidths=0.8)
     ax[1, 2].set_title('final raw chi2/N per patch', fontsize=10)
     fig.colorbar(ht, ax=ax[1, 2], shrink=0.85, label='chi2/N')
     if shifts is not None and shifts.any():
@@ -161,7 +177,7 @@ def diagnostic_plots(out_dir, stem='mfbd', log=print):
     ax[0].set_ylabel('raw chi2/N')
     ax[0].set_title('fit statistic after every object step (grey band: shifts only)', fontsize=10)
     ax[0].legend()
-    dec = (hist[:, :-1] - hist[:, 1:]) / hist[:, :-1]
+    dec = (hist[:, :-1] - hist[:, 1:]) / np.maximum(hist[:, :-1], 1e-12)
     ax[1].plot(it[1:], np.where(dec > 0, dec, np.nan).T, color='C1', lw=0.6, alpha=0.35)
     med = np.median(dec, 0)
     ax[1].plot(it[1:], np.where(med > 0, med, np.nan), color='k', lw=2, label='median')
