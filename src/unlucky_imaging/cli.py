@@ -29,6 +29,32 @@ def _size(text):
     return int(h), int(w or h)
 
 
+def _n_wavelengths(text):
+    t = text.strip().lower()
+    if t == 'auto':
+        return 'auto'
+    n = int(t)
+    if n < 1:
+        raise argparse.ArgumentTypeError('--n-wavelengths must be "auto" or an integer >= 1')
+    return n
+
+
+def _sed(text):
+    t = text.strip()
+    low = t.lower()
+    if low in ('solar', 'sun', 'antares', 'achernar', 'vega', 'flat'):
+        return low
+    try:
+        val = float(t)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f'invalid --sed {text!r}: give solar, antares, achernar, vega, flat, or Kelvin temperature'
+        ) from exc
+    if val <= 0:
+        raise argparse.ArgumentTypeError('--sed temperature must be > 0 K')
+    return val
+
+
 # ---------------------------------------------------------------------------- argument groups
 def _add_prep_args(p):
     g = p.add_argument_group('frame selection and alignment')
@@ -57,8 +83,24 @@ def _add_telescope_args(p):
 def _add_deconv_args(p):
     g = p.add_argument_group('deconvolution')
     g.add_argument('--wavelengths', type=_floats,
-                   help='effective wavelength(s) in nm, comma separated: R,G,B for a color camera '
-                        '(default 650,530,460), one value for monochrome (default 550)')
+                   help='monochromatic wavelength(s) in nm, comma separated: R,G,B for a color camera, '
+                        'one value for monochrome (mutually exclusive with --bandpass)')
+    g.add_argument('--bandpass',
+                   help='broadband filter preset (bayer_starvis, sloan_r, sloan_g, sloan_i, zwo_g, zwo_r, zwo_b, '
+                        'luminance, halpha, sii, ir685) or path to a throughput CSV '
+                        '(default: bayer_starvis for color, 550 nm monochromatic for mono)')
+    g.add_argument('--n-wavelengths', type=_n_wavelengths, default='auto',
+                   help='quadrature wavelengths per band: auto or integer >= 1 (default: auto)')
+    g.add_argument('--sed', type=_sed, default='solar',
+                   help='source spectrum for broadband weighting: solar, antares, achernar, vega, flat, '
+                        'or Kelvin temperature (default: solar)')
+    g.add_argument('--adr', choices=['auto', 'geometry', 'off'], default='auto',
+                   help='intra-band atmospheric dispersion model: auto (3-channel Ciddor fit on Bayer, '
+                        'geometric when --zenith-angle > 0 on mono), geometry, or off (default: auto)')
+    g.add_argument('--zenith-angle', type=float, default=0.0,
+                   help='zenith angle z in degrees for atmospheric dispersion (default: 0)')
+    g.add_argument('--dispersion-angle', type=float, default=0.0,
+                   help='zenith / dispersion direction angle in degrees on detector (0 = +y, 90 = +x; default: 0)')
     g.add_argument('--frames', type=int, help='use the N sharpest prepared frames (default: all)')
     g.add_argument('--outer', type=int, default=14, help='outer (object/wavefront) iterations (default 14)')
     g.add_argument('--jmax', type=int, default=15, help='highest Zernike (Noll) index fitted (default 15)')
@@ -86,9 +128,13 @@ def _telescope(args):
 
 
 def _deconv_kwargs(args):
-    return dict(telescope=_telescope(args), wavelengths_nm=args.wavelengths, n_frames=args.frames,
-                tag=args.tag, patch=args.patch, stride=args.stride, border=args.border, j_max=args.jmax,
-                n_outer=args.outer, mu=args.mu, target_aperture_mm=args.target_aperture,
+    if args.wavelengths is not None and args.bandpass is not None:
+        sys.exit('error: give either --wavelengths or --bandpass, not both')
+    return dict(telescope=_telescope(args), wavelengths_nm=args.wavelengths, bandpass=args.bandpass,
+                n_wavelengths=args.n_wavelengths, sed=args.sed, adr=args.adr,
+                zenith_deg=args.zenith_angle, dispersion_deg=args.dispersion_angle,
+                n_frames=args.frames, tag=args.tag, patch=args.patch, stride=args.stride, border=args.border,
+                j_max=args.jmax, n_outer=args.outer, mu=args.mu, target_aperture_mm=args.target_aperture,
                 signal_threshold=args.threshold, device=args.device, align=args.align, log=_log)
 
 
@@ -159,7 +205,8 @@ def cmd_synthetic(args):
     from .synthetic import make_video, write_ser
     tel = Telescope(args.aperture, args.obstruction, args.pixel_scale)
     video = make_video(camera=args.camera, n_frames=args.frames, size=args.size, telescope=tel,
-                       r0_cm=args.r0, seed=args.seed)
+                       r0_cm=args.r0, seed=args.seed, bands=args.bandpass, sed=args.sed,
+                       zenith_deg=args.zenith_angle, dispersion_deg=args.dispersion_angle)
     out = pathlib.Path(args.output)
     write_ser(out, video)
     truth = out.with_name(out.stem + '_truth.npz')
@@ -232,6 +279,11 @@ def build_parser():
     p.add_argument('--aperture', type=float, default=235.0, help='mm (default 235)')
     p.add_argument('--obstruction', type=float, default=85.0, help='mm (default 85)')
     p.add_argument('--pixel-scale', type=float, default=0.1665, help='arcsec/px (default 0.1665)')
+    p.add_argument('--bandpass', help='optional broadband preset or throughput CSV for polychromatic truth')
+    p.add_argument('--sed', type=_sed, default='solar', help='source SED for broadband truth (default: solar)')
+    p.add_argument('--zenith-angle', type=float, default=0.0, help='zenith angle z in degrees for ADR (default: 0)')
+    p.add_argument('--dispersion-angle', type=float, default=0.0,
+                   help='dispersion direction angle in degrees on detector (default: 0)')
     p.set_defaults(func=cmd_synthetic)
     return ap
 

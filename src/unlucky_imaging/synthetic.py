@@ -25,11 +25,13 @@ Images are (row, column) arrays, row 0 at the top. A positive shift moves the im
 row / column index. The scene has no sky orientation. Convolutions are done with FFTs on a canvas
 larger than the frame, so nothing wraps around into the visible area.
 """
+import math
 import numpy as np
 import scipy.fft as sfft
 
 from . import cfa, ser
-from .optics import Telescope, ideal_otf
+from .bandpass import ARCSEC, SpectralBand, ciddor_refractivity, resolve_bandpass
+from .optics import Telescope, ideal_otf, polychromatic_ideal_otf
 
 SCREEN_DX_M = 2.5e-3     # sampling of the phase screen [m]; also the unit of wind_px_per_frame
 SCREEN_N = 512           # smallest FFT phase screen [px]; Lane sub-harmonics add the larger scales
@@ -225,13 +227,18 @@ def add_detector_noise(expected_dn, rng, gain_dn_per_e=0.655, read_noise_e=2.3, 
 def make_video(camera='bayer', n_frames=100, size=128, telescope=None, wavelengths_nm=None,
                pattern='RGGB', r0_cm=10.0, wind_px_per_frame=80.0, sub_exposures=4, jitter_px=1.0,
                peak_electrons=300.0, gain_dn_per_e=0.655, read_noise_e=2.3, sky_dn=7.0, bit_depth=8,
-               seed=0):
+               seed=0, bands=None, sed='solar', zenith_deg=0.0, dispersion_deg=0.0,
+               adr_scale=1.0, n_truth_wavelengths=15, pressure_hpa=1006.0, temp_c=20.0):
     """Simulate a planetary video and return it with the truth.
 
     camera: 'bayer' (raw color mosaic, three wavelengths ordered R, G, B) or 'mono' (one wavelength).
     n_frames, size: number of frames and their width = height in pixels (even for 'bayer').
     telescope: optics.Telescope; default 235 mm aperture, 85 mm obstruction, 0.1665 arcsec/px.
     wavelengths_nm: default (650, 530, 460) for 'bayer', (550,) for 'mono'.
+    bands: optional broadband preset name (e.g. 'bayer_starvis', 'sloan_r'), CSV path, or SpectralBand(s),
+        simulated at `n_truth_wavelengths` (default 15) quadrature sub-wavelengths per channel.
+    zenith_deg, dispersion_deg, adr_scale: atmospheric differential refraction parameters (Ciddor 1996);
+        `adr_scale` in [0, 1] models residual dispersion after a partial ADC (e.g. 0.35 = 65% cancelled).
     pattern: Bayer pattern of the sensor (ignored for 'mono').
     r0_cm: Fried parameter at 500 nm; it grows as wavelength^(6/5) for the other colors.
     wind_px_per_frame: how far the turbulence slides across the aperture during one exposure, in
@@ -263,57 +270,157 @@ def make_video(camera='bayer', n_frames=100, size=128, telescope=None, wavelengt
     else:
         pattern = None
     telescope = telescope or Telescope(235.0, 85.0, 0.1665)
-    if wavelengths_nm is None:
-        wavelengths_nm = (650, 530, 460) if bayer else (550,)
-    wavelengths_nm = tuple(float(w) for w in wavelengths_nm)
-    if len(wavelengths_nm) != (3 if bayer else 1):
-        raise ValueError(f'{camera} camera needs {3 if bayer else 1} wavelength(s) ({"R, G, B" if bayer else "one"})')
-    if telescope.cutoff(min(wavelengths_nm)) >= 0.5:
-        raise ValueError('pixels too large: the optics pass frequencies above the pixel Nyquist limit '
-                         f'(cutoff {telescope.cutoff(min(wavelengths_nm)):.2f} cycles/px at {min(wavelengths_nm):g} nm)')
     if not 1 <= bit_depth <= 16 or sub_exposures < 1:
         raise ValueError('need 1 <= bit_depth <= 16 and sub_exposures >= 1')
 
-    margin = MARGIN_PX + int(np.ceil(4 * jitter_px))      # room for the PSF wings and the jitter
+    # Exact bit-identical upstream monochromatic path when neither bands nor ADR are requested
+    if bands is None and float(zenith_deg) == 0.0:
+        if wavelengths_nm is None:
+            wavelengths_nm = (650, 530, 460) if bayer else (550,)
+        wavelengths_nm = tuple(float(w) for w in wavelengths_nm)
+        if len(wavelengths_nm) != (3 if bayer else 1):
+            raise ValueError(f'{camera} camera needs {3 if bayer else 1} wavelength(s) ({"R, G, B" if bayer else "one"})')
+        if telescope.cutoff(min(wavelengths_nm)) >= 0.5:
+            raise ValueError('pixels too large: the optics pass frequencies above the pixel Nyquist limit '
+                             f'(cutoff {telescope.cutoff(min(wavelengths_nm)):.2f} cycles/px at {min(wavelengths_nm):g} nm)')
+
+        margin = MARGIN_PX + int(np.ceil(4 * jitter_px))      # room for the PSF wings and the jitter
+        canvas = sfft.next_fast_len(size + 2 * margin)
+        off = (canvas - size) // 2
+        peak_dn = peak_electrons * gain_dn_per_e
+
+        with sfft.set_workers(4):
+            # Truth, in DN, scaled so the brightest pixel of any color in the frame is peak_dn.
+            weight = np.interp(wavelengths_nm, _color_NM, _color_WEIGHT)
+            scene = weight[:, None, None] * _render_planet(size, canvas, telescope.pixel_scale_arcsec)
+            scene *= peak_dn / scene[:, off:off + size, off:off + size].max()
+            scene_ft = sfft.rfft2(scene)
+            fy, fx = np.fft.fftfreq(canvas), np.fft.rfftfreq(canvas)
+            radial = np.hypot(fy[:, None], fx[None, :])      # spatial frequency [cycles/px]
+
+            crop = (Ellipsis, slice(off, off + size), slice(off, off + size))
+            otf = ideal_otf(radial[None] / np.array([telescope.cutoff(w) for w in wavelengths_nm])[:, None, None])
+            target = sfft.irfft2(scene_ft * otf, s=(canvas, canvas))
+
+            pupils, half, pupil_dx = _pupils(telescope, wavelengths_nm, canvas)
+            turb = _Turbulence(r0_cm * 1e-2, pupil_dx, half, wind_px_per_frame, sub_exposures, seed)
+            shifts = np.random.default_rng((seed, 1)).normal(0.0, jitter_px, (n_frames, 2))
+            masks = cfa.channel_masks(pattern, (size, size))[:, None] if bayer else None
+
+            frames = np.empty((n_frames, size, size), np.uint8 if bit_depth <= 8 else np.uint16)
+            batch = int(np.clip(4e6 // (sub_exposures * canvas ** 2), 1, 16)) // 2 * 2 or 2
+            for k0 in range(0, n_frames, batch):
+                k1 = min(k0 + batch, n_frames)
+                psf = _frame_psfs(turb.screens(k0, k1), turb, pupils, half, wavelengths_nm, canvas)
+                ramp = np.exp(-2j * np.pi * (fy[None, :, None] * shifts[k0:k1, 0, None, None]
+                                             + fx[None, None, :] * shifts[k0:k1, 1, None, None]))
+                img = sfft.irfft2(scene_ft[:, None] * ramp[None] * sfft.rfft2(psf), s=(canvas, canvas))[crop]
+                expected = (img * masks).sum(0) if bayer else img[0]
+                for k in range(k0, k1):
+                    frames[k] = add_detector_noise(expected[k - k0], np.random.default_rng((seed, 2, k)),
+                                                   gain_dn_per_e, read_noise_e, sky_dn, bit_depth)
+
+        return {'frames': frames, 'objects': scene[crop].astype(np.float32), 'target': target[crop].astype(np.float32),
+                'shifts': shifts, 'camera': camera, 'pattern': pattern, 'wavelengths_nm': wavelengths_nm,
+                'telescope': telescope, 'sky_dn': float(sky_dn), 'gain_dn_per_e': float(gain_dn_per_e),
+                'read_noise_dn': float(read_noise_e * gain_dn_per_e), 'bit_depth': int(bit_depth),
+                'r0_cm': float(r0_cm), 'seed': int(seed)}
+
+    # Broadband polychromatic + Ciddor (1996) inter- and intra-band ADR forward simulation
+    if bands is not None and wavelengths_nm is not None:
+        raise ValueError('give either wavelengths_nm or bands, not both')
+    if bands is None:
+        wl_def = (650.0, 530.0, 460.0) if bayer else (550.0,)
+        wl_in = tuple(float(w) for w in (wavelengths_nm if wavelengths_nm is not None else wl_def))
+        if len(wl_in) != (3 if bayer else 1):
+            raise ValueError(f'{camera} camera needs {3 if bayer else 1} wavelength(s)')
+        truth_bands = tuple(SpectralBand.monochromatic(w) for w in wl_in)
+    else:
+        truth_bands = resolve_bandpass(bandpass=bands, camera=camera, n_wavelengths=n_truth_wavelengths,
+                                       sed=sed, aperture_mm=telescope.aperture_mm, zenith_deg=zenith_deg,
+                                       pressure_hpa=pressure_hpa, temp_c=temp_c)
+
+    wavelengths_nm = tuple(b.effective_wavelength_nm for b in truth_bands)
+    min_wl = min(b.min_wavelength_nm for b in truth_bands)
+    if telescope.cutoff(min_wl) >= 0.5:
+        raise ValueError('pixels too large: the optics pass frequencies above the pixel Nyquist limit '
+                         f'(cutoff {telescope.cutoff(min_wl):.2f} cycles/px at {min_wl:g} nm)')
+
+    tan_z = float(adr_scale) * math.tan(math.radians(float(zenith_deg)))
+    psi = math.radians(float(dispersion_deg))
+    adr_vec = (tan_z * math.cos(psi), tan_z * math.sin(psi)) if abs(tan_z) > 0.0 else None
+
+    px_rad = telescope.pixel_scale_arcsec * ARCSEC
+    n_bars = [
+        float(np.sum(np.asarray(b.weights, dtype=np.float64)
+                     * ciddor_refractivity(b.wavelengths_nm, pressure_hpa=pressure_hpa, temp_c=temp_c)))
+        for b in truth_bands
+    ]
+    n_ref = n_bars[1] if bayer else n_bars[0]
+    flat_lams = [lam for b in truth_bands for lam in b.wavelengths_nm]
+    sub_shifts = []
+    for lam in flat_lams:
+        if adr_vec is not None:
+            dn_px = (ciddor_refractivity(lam, pressure_hpa=pressure_hpa, temp_c=temp_c) - n_ref) / px_rad
+            sub_shifts.append((dn_px * adr_vec[0], dn_px * adr_vec[1]))
+        else:
+            sub_shifts.append((0.0, 0.0))
+    max_adr_px = max((math.hypot(dy, dx) for dy, dx in sub_shifts), default=0.0)
+
+    margin = MARGIN_PX + int(np.ceil(4 * jitter_px + max_adr_px))
     canvas = sfft.next_fast_len(size + 2 * margin)
     off = (canvas - size) // 2
-    n_ch = len(wavelengths_nm)
     peak_dn = peak_electrons * gain_dn_per_e
 
     with sfft.set_workers(4):
-        # Truth, in DN, scaled so the brightest pixel of any color in the frame is peak_dn.
-        weight = np.interp(wavelengths_nm, _color_NM, _color_WEIGHT)
+        weight = np.array([
+            float(np.sum(np.asarray(b.weights) * np.interp(b.wavelengths_nm, _color_NM, _color_WEIGHT)))
+            for b in truth_bands
+        ])
         scene = weight[:, None, None] * _render_planet(size, canvas, telescope.pixel_scale_arcsec)
         scene *= peak_dn / scene[:, off:off + size, off:off + size].max()
         scene_ft = sfft.rfft2(scene)
         fy, fx = np.fft.fftfreq(canvas), np.fft.rfftfreq(canvas)
-        radial = np.hypot(fy[:, None], fx[None, :])      # spatial frequency [cycles/px]
+        radial = np.hypot(fy[:, None], fx[None, :])
 
         crop = (Ellipsis, slice(off, off + size), slice(off, off + size))
-        otf = ideal_otf(radial[None] / np.array([telescope.cutoff(w) for w in wavelengths_nm])[:, None, None])
+        otf = np.stack([polychromatic_ideal_otf(radial, telescope, b) for b in truth_bands])
         target = sfft.irfft2(scene_ft * otf, s=(canvas, canvas))
 
-        pupils, half, pupil_dx = _pupils(telescope, wavelengths_nm, canvas)
+        pupils, half, pupil_dx = _pupils(telescope, flat_lams, canvas)
         turb = _Turbulence(r0_cm * 1e-2, pupil_dx, half, wind_px_per_frame, sub_exposures, seed)
         shifts = np.random.default_rng((seed, 1)).normal(0.0, jitter_px, (n_frames, 2))
         masks = cfa.channel_masks(pattern, (size, size))[:, None] if bayer else None
 
+        adr_ramps = np.stack([
+            np.exp(-2j * np.pi * (fy[:, None] * dy + fx[None, :] * dx))
+            for dy, dx in sub_shifts
+        ])
         frames = np.empty((n_frames, size, size), np.uint8 if bit_depth <= 8 else np.uint16)
-        batch = int(np.clip(4e6 // (sub_exposures * canvas ** 2), 1, 16)) // 2 * 2 or 2   # even: screens come in pairs
+        batch = int(np.clip(4e6 // (sub_exposures * canvas ** 2), 1, 8)) // 2 * 2 or 2
         for k0 in range(0, n_frames, batch):
             k1 = min(k0 + batch, n_frames)
-            psf = _frame_psfs(turb.screens(k0, k1), turb, pupils, half, wavelengths_nm, canvas)
-            # Shift each frame by its jitter (Fourier shift theorem) and blur it with its PSF.
+            psfs_all = _frame_psfs(turb.screens(k0, k1), turb, pupils, half, flat_lams, canvas)
+            h_channels = []
+            idx_flat = 0
+            for b in truth_bands:
+                h_c = 0.0
+                for w_q in b.weights:
+                    h_c = h_c + w_q * sfft.rfft2(psfs_all[idx_flat]) * adr_ramps[idx_flat][None]
+                    idx_flat += 1
+                h_channels.append(h_c)
+            h_poly = np.stack(h_channels)
             ramp = np.exp(-2j * np.pi * (fy[None, :, None] * shifts[k0:k1, 0, None, None]
                                          + fx[None, None, :] * shifts[k0:k1, 1, None, None]))
-            img = sfft.irfft2(scene_ft[:, None] * ramp[None] * sfft.rfft2(psf), s=(canvas, canvas))[crop]
-            expected = (img * masks).sum(0) if bayer else img[0]       # Bayer: keep one color per pixel
+            img = sfft.irfft2(scene_ft[:, None] * ramp[None] * h_poly, s=(canvas, canvas))[crop]
+            expected = (img * masks).sum(0) if bayer else img[0]
             for k in range(k0, k1):
                 frames[k] = add_detector_noise(expected[k - k0], np.random.default_rng((seed, 2, k)),
                                                gain_dn_per_e, read_noise_e, sky_dn, bit_depth)
 
     return {'frames': frames, 'objects': scene[crop].astype(np.float32), 'target': target[crop].astype(np.float32),
             'shifts': shifts, 'camera': camera, 'pattern': pattern, 'wavelengths_nm': wavelengths_nm,
+            'bands': truth_bands, 'adr_vec': adr_vec,
             'telescope': telescope, 'sky_dn': float(sky_dn), 'gain_dn_per_e': float(gain_dn_per_e),
             'read_noise_dn': float(read_noise_e * gain_dn_per_e), 'bit_depth': int(bit_depth),
             'r0_cm': float(r0_cm), 'seed': int(seed)}

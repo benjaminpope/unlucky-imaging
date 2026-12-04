@@ -35,6 +35,7 @@ Results are rewritten after every patch, so an interrupted run still leaves a us
 """
 import csv
 import json
+import math
 import pathlib
 import time
 
@@ -44,6 +45,7 @@ import torch
 
 from . import __version__
 from .align import align_channels
+from .bandpass import ARCSEC, ciddor_refractivity, resolve_bandpass
 from .cfa import bilinear_demosaic, channel_masks
 from .optics import Telescope
 from .solver import PatchMFBD, estimate_shifts, select_device
@@ -81,14 +83,90 @@ def _per_channel(value, n, name):
     return np.where(np.isnan(v), np.nanmean(v), v).astype(np.float32)
 
 
+def estimate_bayer_adr_vector(fill, bands, pixel_scale_arcsec: float,
+                              pressure_hpa: float = 1006.0, temp_c: float = 20.0,
+                              min_shift_px: float = 0.5,
+                              max_rel_residual: float = 0.25) -> tuple[float, float] | None:
+    """Estimate the post-ADC atmospheric dispersion vector kappa = tan(z)*(cos psi, sin psi) from
+    inter-channel (R - G, B - G) shifts of a 3-channel Bayer stack via 2-DoF Ciddor regression.
+
+    Returns (kappa_y, kappa_x) when |dx_{B-R}| >= min_shift_px and the Ciddor collinearity
+    relative residual is < max_rel_residual, else None (rejecting intrinsic colour gradients).
+    """
+    fill_arr = np.asarray(fill, dtype=np.float64)
+    if fill_arr.shape[0] != 3 or len(bands) != 3:
+        raise ValueError('estimate_bayer_adr_vector requires 3 channels (R, G, B)')
+    _, shifts = align_channels(fill_arr, ref=1)
+    dx_rg = np.asarray(shifts[0], dtype=np.float64)
+    dx_bg = np.asarray(shifts[2], dtype=np.float64)
+    span_br = float(np.hypot(*(dx_bg - dx_rg)))
+    if not np.isfinite(span_br) or span_br < min_shift_px:
+        return None
+
+    n_bars = [
+        float(np.sum(np.asarray(b.weights, dtype=np.float64)
+                     * ciddor_refractivity(b.wavelengths_nm, pressure_hpa=pressure_hpa, temp_c=temp_c)))
+        for b in bands
+    ]
+    px_rad = float(pixel_scale_arcsec) * ARCSEC
+    a_r = (n_bars[0] - n_bars[1]) / px_rad
+    a_b = (n_bars[2] - n_bars[1]) / px_rad
+    denom = a_r ** 2 + a_b ** 2
+    if denom <= 1e-30:
+        return None
+
+    kappa = (a_r * dx_rg + a_b * dx_bg) / denom
+    pred_rg = a_r * kappa
+    pred_bg = a_b * kappa
+    res_norm = math.sqrt(float(np.sum((dx_rg - pred_rg) ** 2 + (dx_bg - pred_bg) ** 2)))
+    dat_norm = math.sqrt(float(np.sum(dx_rg ** 2 + dx_bg ** 2)))
+    if dat_norm <= 1e-12 or (res_norm / dat_norm) >= max_rel_residual:
+        return None
+    return float(kappa[0]), float(kappa[1])
+
+
+def _resolve_adr_vector(adr, bayer, fill, bands, pixel_scale_arcsec, zenith_deg, dispersion_deg,
+                        pressure_hpa, temp_c):
+    if adr in ('off', None, False):
+        return None
+    if isinstance(adr, (tuple, list, np.ndarray)):
+        v = np.asarray(adr, dtype=np.float64).ravel()
+        if v.size != 2 or not np.all(np.isfinite(v)):
+            raise ValueError('adr vector must be a finite 2-element sequence (kappa_y, kappa_x)')
+        return float(v[0]), float(v[1])
+    mode = str(adr).strip().lower()
+    if mode == 'geometry':
+        if float(zenith_deg) > 0.0:
+            tan_z = math.tan(math.radians(float(zenith_deg)))
+            psi = math.radians(float(dispersion_deg))
+            return tan_z * math.cos(psi), tan_z * math.sin(psi)
+        return None
+    if mode == 'auto':
+        if bayer:
+            return estimate_bayer_adr_vector(fill, bands, pixel_scale_arcsec,
+                                             pressure_hpa=pressure_hpa, temp_c=temp_c)
+        if float(zenith_deg) > 0.0:
+            tan_z = math.tan(math.radians(float(zenith_deg)))
+            psi = math.radians(float(dispersion_deg))
+            return tan_z * math.cos(psi), tan_z * math.sin(psi)
+        return None
+    raise ValueError(f"adr must be 'auto', 'geometry', or 'off', got {adr!r}")
+
+
 def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=None, half='all',
                out_dir=None, tag='', patch=64, stride=32, border=8, j_max=15, n_outer=14,
                cg_iter=25, mu=1e-3, target_aperture_mm=None, signal_threshold=0.1, device=None,
-               align=True, plots=True, log=print):
+               align=True, plots=True, log=print, bandpass=None, n_wavelengths='auto',
+               sed='solar', adr='auto', zenith_deg=0.0, dispersion_deg=0.0,
+               pressure_hpa=1006.0, temp_c=20.0):
     """Deconvolve the aligned stack in `prep_dir` patch by patch; returns a summary dict.
 
     n_frames: use the n sharpest frames (default all). half: 'all', or 'even'/'odd' to use every
     other frame (two independent reconstructions for the Fourier ring correlation check).
+    bandpass: broadband filter preset (default 'bayer_starvis' for Bayer colour when wavelengths_nm
+    is omitted), path to a two-column throughput CSV, or SpectralBand(s).
+    adr: 'auto' (global 3-channel Ciddor regression on Bayer; geometric when zenith_deg > 0 on mono),
+    'geometry' (from zenith_deg, dispersion_deg), or 'off'.
     align: rigidly align the output color channels to green (color cameras).
     plots: write the diagnostic figures at the end.
     """
@@ -100,9 +178,16 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     bayer = meta['camera'] == 'bayer'
     pattern = meta.get('pattern') if bayer else None
     C = 3 if bayer else 1
-    wl = np.asarray(wavelengths_nm if wavelengths_nm is not None else DEFAULT_WAVELENGTHS[meta['camera']], float)
-    if wl.size != C:
-        raise ValueError(f'{meta["camera"]} data need {C} wavelength(s), got {wl.size}')
+    bands = resolve_bandpass(bandpass=bandpass, wavelengths_nm=wavelengths_nm, camera=meta['camera'],
+                             n_wavelengths=n_wavelengths, sed=sed, aperture_mm=telescope.aperture_mm,
+                             zenith_deg=zenith_deg, pressure_hpa=pressure_hpa, temp_c=temp_c)
+    wl = np.array([b.effective_wavelength_nm for b in bands], dtype=float)
+    cut_pairs = [telescope.band_cutoff(b) for b in bands]
+    cut = [c_e for c_e, _ in cut_pairs]
+    cut_max = [c_m for _, c_m in cut_pairs]
+    if max(cut_max) >= 1.0:
+        raise ValueError(f'diffraction cutoff {max(cut_max):.2f} cycles/px >= 1: the pixel scale is too coarse '
+                         'for this aperture and wavelength (check the telescope parameters)')
     if bayer and (patch % 2 or stride % 2):
         raise ValueError('patch and stride must be even for a color camera (keeps the Bayer pattern)')
     device = select_device(device)
@@ -129,11 +214,16 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     mean = (mean / K).astype(np.float32) - sky_map
     fill = bilinear_demosaic(mean, pattern).numpy() if bayer else mean[None]
 
-    cut = [telescope.cutoff(lam) for lam in wl]
+    adr_vec = _resolve_adr_vector(adr, bayer, fill, bands, telescope.pixel_scale_arcsec,
+                                  zenith_deg, dispersion_deg, pressure_hpa, temp_c)
+
     log(f'{K} frames ({half}), {H}x{W} px, {meta["camera"]}{" " + pattern if bayer else ""}, device {device}')
-    log('wavelengths ' + ', '.join(f'{lam:.0f}' for lam in wl) + ' nm -> cutoff D/lambda '
+    m_counts = ', '.join(f'{b.name} (M={len(b.wavelengths_nm)}, eff={b.effective_wavelength_nm:.0f} nm)' for b in bands)
+    log('bands ' + m_counts + ' -> cutoff D/lambda '
         + ', '.join(f'{c:.3f}' for c in cut) + ' cycles/px'
-        + (' (undersampled: cutoff > 0.5)' if max(cut) > 0.5 else ''))
+        + (' (undersampled: cutoff > 0.5)' if max(cut_max) > 0.5 else ''))
+    if adr_vec is not None:
+        log(f'intra-band ADR active: kappa = ({adr_vec[0]:+.3f}, {adr_vec[1]:+.3f})')
 
     ys = patch_origins(H, patch, stride, bayer)
     xs = patch_origins(W, patch, stride, bayer)
@@ -162,12 +252,23 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     shift_only_outer = 3
 
     stem = f'mfbd{tag}' + ('' if half == 'all' else f'_{half}')
+    bands_meta = [
+        dict(name=b.name, wavelengths_nm=list(b.wavelengths_nm), weights=list(b.weights),
+             effective_wavelength_nm=b.effective_wavelength_nm, min_wavelength_nm=b.min_wavelength_nm)
+        for b in bands
+    ]
+    adr_mode = adr if isinstance(adr, str) else ('off' if adr is None or adr is False else 'custom')
     params = dict(version=__version__, prep_dir=str(prep_dir.resolve()), camera=meta['camera'], pattern=pattern,
                   telescope=dict(aperture_mm=telescope.aperture_mm, obstruction_mm=telescope.obstruction_mm,
                                  pixel_scale_arcsec=telescope.pixel_scale_arcsec),
-                  wavelengths_nm=wl.tolist(), cutoff_cycles_per_px=cut, n_frames=K, half=half, patch=patch,
-                  stride=stride, border=border, j_max=j_max, n_outer=n_outer, cg_iter=cg_iter, mu=mu,
-                  shift_only_outer=shift_only_outer, target_aperture_mm=target_aperture_mm or telescope.aperture_mm,
+                  wavelengths_nm=wl.tolist(), cutoff_cycles_per_px=cut, cutoff_max_cycles_per_px=cut_max,
+                  bands=bands_meta, sed=str(sed), adr_mode=adr_mode,
+                  adr_vec=list(adr_vec) if adr_vec is not None else None,
+                  zenith_deg=float(zenith_deg), dispersion_deg=float(dispersion_deg),
+                  pressure_hpa=float(pressure_hpa), temp_c=float(temp_c),
+                  n_frames=K, half=half, patch=patch, stride=stride, border=border, j_max=j_max,
+                  n_outer=n_outer, cg_iter=cg_iter, mu=mu, shift_only_outer=shift_only_outer,
+                  target_aperture_mm=target_aperture_mm or telescope.aperture_mm,
                   signal_threshold=signal_threshold, device=str(device), sky=sky.tolist(),
                   gain=gain.tolist(), read_variance=rvar.tolist(), align_channels=bool(align and bayer))
     rows = []
@@ -179,8 +280,9 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
         # Initial shifts from cross-correlating each frame with the mean (demosaiced luminance for color)
         reg_img = bilinear_demosaic(frames_t, pattern).mean(-3) if bayer else frames_t
         init = estimate_shifts(reg_img, reg_img.mean(0))
-        dec = PatchMFBD(frames_t, masks_patch, telescope, wl, gain=gain, read_variance=rvar, j_max=j_max,
-                        border=border, target_aperture_mm=target_aperture_mm, device=device)
+        dec = PatchMFBD(frames_t, masks_patch, telescope, bands=bands, gain=gain, read_variance=rvar, j_max=j_max,
+                        border=border, target_aperture_mm=target_aperture_mm, device=device,
+                        adr_vec=adr_vec, pressure_hpa=pressure_hpa, temp_c=temp_c)
         dec.shifts = (init - init.mean(0)).to(dec.device)
         hist = dec.run(n_outer=n_outer, cg_iter=cg_iter, mu=mu, shift_only_outer=shift_only_outer)
         acc['t'][:, y:y + patch, x:x + patch] += dec.target_image().cpu().numpy() * wpatch
@@ -225,10 +327,26 @@ def _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, ela
         obj, _ = align_channels(obj, shifts=shifts)
     model0 = np.where(w_act > 1e-6, acc['m'] / norm, np.nan)  # NaN where no patch was deconvolved
     hist = np.asarray(diag['chi2_history'], np.float32).reshape(len(diag['chi2_history']), -1)
+    m_max = max(len(b['wavelengths_nm']) for b in params['bands'])
+    band_lams = np.zeros((len(params['bands']), m_max), dtype=np.float64)
+    band_wts = np.zeros((len(params['bands']), m_max), dtype=np.float64)
+    for c_i, b_meta in enumerate(params['bands']):
+        k_m = len(b_meta['wavelengths_nm'])
+        band_lams[c_i, :k_m] = b_meta['wavelengths_nm']
+        band_wts[c_i, :k_m] = b_meta['weights']
+    adr_arr = (np.asarray(params['adr_vec'], dtype=np.float64)
+               if params['adr_vec'] is not None else np.zeros(2, dtype=np.float64))
     np.savez(out_dir / f'{stem}.npz', target=target.astype(np.float32), object=obj.astype(np.float32),
              mean=fill.astype(np.float32), alpha=alpha.astype(np.float32), frames=idx,
              wavelengths_nm=np.asarray(params['wavelengths_nm']),
-             cutoff_cycles_per_px=np.asarray(params['cutoff_cycles_per_px']), channel_shifts=shifts,
+             cutoff_cycles_per_px=np.asarray(params['cutoff_cycles_per_px']),
+             cutoff_max_cycles_per_px=np.asarray(params['cutoff_max_cycles_per_px']),
+             band_names=np.asarray([b['name'] for b in params['bands']]),
+             band_wavelengths_nm=band_lams, band_weights=band_wts,
+             band_effective_wavelengths_nm=np.asarray([b['effective_wavelength_nm'] for b in params['bands']]),
+             band_min_wavelengths_nm=np.asarray([b['min_wavelength_nm'] for b in params['bands']]),
+             adr_vec=adr_arr, adr_active=np.bool_(params['adr_vec'] is not None),
+             channel_shifts=shifts,
              chi2_history=hist, patch_yx=np.asarray(diag['patch_yx'], int).reshape(-1, 2),
              frame0=diag['frame0'], model0=model0.astype(np.float32), sigma0=diag['sigma0'],
              frame0_index=diag['frame0_index'], frame0_video_index=diag['frame0_video_index'])
