@@ -9,6 +9,7 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
+from scipy import special
 import torch
 
 from .bandpass import ARCSEC, SpectralBand, ciddor_refractivity, preset_bands
@@ -26,6 +27,31 @@ class Telescope:
     def from_focal_length(cls, aperture_mm, obstruction_mm, focal_length_mm, pixel_size_um):
         """Pixel scale = 206265 * pixel size / effective focal length (include any Barlow)."""
         return cls(aperture_mm, obstruction_mm, 206.264806 * pixel_size_um / focal_length_mm)
+
+    @classmethod
+    def huntsman_400mm(cls, f_number: float = 2.8) -> 'Telescope':
+        """Canon EF 400mm f/2.8L IS II USM + ZWO ASI183MM Pro (2.4 um pixels, 1.2376 arcsec/px)."""
+        f_num = float(f_number)
+        if not math.isfinite(f_num) or f_num <= 0.0:
+            raise ValueError(f'f_number must be finite and positive, got {f_number}')
+        aperture_mm = 142.857 if math.isclose(f_num, 2.8, rel_tol=1e-9) else 400.0 / f_num
+        return cls(aperture_mm, 0.0, 1.2376)
+
+    @classmethod
+    def huntsman_200mm(cls, f_number: float = 2.8) -> 'Telescope':
+        """Canon EF 200mm telephoto lens + ZWO ASI183MM Pro (2.4 um pixels, 2.4752 arcsec/px)."""
+        f_num = float(f_number)
+        if not math.isfinite(f_num) or f_num <= 0.0:
+            raise ValueError(f'f_number must be finite and positive, got {f_number}')
+        return cls(200.0 / f_num, 0.0, 2.4752)
+
+    @classmethod
+    def huntsman_70mm(cls, f_number: float = 2.8) -> 'Telescope':
+        """Canon EF 70mm telephoto lens + ZWO ASI183MM Pro (2.4 um pixels, 7.0719 arcsec/px)."""
+        f_num = float(f_number)
+        if not math.isfinite(f_num) or f_num <= 0.0:
+            raise ValueError(f'f_number must be finite and positive, got {f_number}')
+        return cls(70.0 / f_num, 0.0, 7.0719)
 
     def cutoff(self, wavelength_nm):
         """Diffraction cutoff D/lambda in cycles per pixel."""
@@ -102,12 +128,145 @@ def polychromatic_ideal_otf(fr, telescope: Telescope, band: SpectralBand, scale:
     return out
 
 
+def noll_covariance(js, d_over_r0: float = 1.0) -> np.ndarray:
+    """Exact Kolmogorov Zernike covariance matrix <a_j a_{j'}> in float64 [rad^2].
+
+    Evaluates Noll (1976, J. Opt. Soc. Am. 66, 207, Eq. 25) via the closed-form
+    Weber-Schafheitlin discontinuous Bessel integral (NIST DLMF 10.22.57).
+
+    js: sequence of Noll indices j >= 2 (piston j = 1 has infinite Kolmogorov variance).
+    d_over_r0: ratio D / r_0 of clear aperture diameter D to Fried parameter r_0 (> 0).
+    """
+    dr0 = float(d_over_r0)
+    if not math.isfinite(dr0) or dr0 <= 0.0:
+        raise ValueError(f'd_over_r0 must be finite and > 0, got {d_over_r0!r}')
+    js_list = [int(j) for j in js]
+    if not js_list:
+        raise ValueError('js must be non-empty')
+    if any(j < 2 for j in js_list):
+        raise ValueError(f'Noll Kolmogorov covariance requires j >= 2 (piston j=1 diverges), got {js_list}')
+
+    c_d = 2.0 * ((24.0 / 5.0) * special.gamma(6.0 / 5.0)) ** (5.0 / 6.0)
+    p = 8.0 / 3.0
+    i_p = -(2.0 ** (-p)) * special.gamma((1.0 - p) / 2.0) / special.gamma((1.0 + p) / 2.0)
+    c_phi = c_d / (4.0 * math.pi * ((2.0 * math.pi) ** (5.0 / 3.0)) * i_p)
+    pref = c_phi * (0.5 ** (5.0 / 3.0)) * (2.0 / math.pi) * ((2.0 * math.pi) ** (11.0 / 3.0))
+    lam = 14.0 / 3.0
+
+    n_modes = len(js_list)
+    cov = np.zeros((n_modes, n_modes), dtype=np.float64)
+    scale = dr0 ** (5.0 / 3.0)
+    nm_table = [noll_to_nm(j) for j in js_list]
+    for a, (n, m) in enumerate(nm_table):
+        for b in range(a, n_modes):
+            np_, mp = nm_table[b]
+            if m != mp or ((n + np_) % 2 != 0):
+                continue
+            mu, nu = n + 1.0, np_ + 1.0
+            ws = (
+                special.gamma(lam)
+                * special.gamma((mu + nu - lam + 1.0) / 2.0)
+                / (
+                    (2.0 ** lam)
+                    * special.gamma((-mu + nu + lam + 1.0) / 2.0)
+                    * special.gamma((mu + nu + lam + 1.0) / 2.0)
+                    * special.gamma((mu - nu + lam + 1.0) / 2.0)
+                )
+            )
+            sign = (-1) ** ((n + np_ - 2 * abs(m)) // 2)
+            val = scale * pref * sign * math.sqrt((n + 1) * (np_ + 1)) * ws
+            cov[a, b] = val
+            cov[b, a] = val
+    return cov
+
+
+def noll_cholesky(js, d_over_r0: float = 1.0, dtype=np.float64) -> np.ndarray:
+    """Lower-triangular Cholesky factor L_Noll such that L_Noll @ L_Noll.T == noll_covariance(js, d_over_r0).
+
+    Factorized in float64 and cast to `dtype` (default `np.float64`; pass `np.float32` for GPU/MPS).
+    """
+    js_list = [int(j) for j in js]
+    if len(set(js_list)) != len(js_list):
+        raise ValueError(f'js must contain distinct Noll indices for Cholesky factorization, got {js_list}')
+    cov = noll_covariance(js_list, d_over_r0=d_over_r0)
+    try:
+        chol = np.linalg.cholesky(cov)
+    except np.linalg.LinAlgError:
+        jitter = 1e-12 * float(np.max(np.diag(cov))) * np.eye(cov.shape[0], dtype=np.float64)
+        chol = np.linalg.cholesky(cov + jitter)
+    return chol.astype(dtype, copy=False)
+
+
+def fit_r0_from_modes(modes_dynamic, js, aperture_mm: float, wavelength_nm: float,
+                      j_fit_max: int = 10) -> dict[str, object]:
+    """Estimate Fried's coherence length r_0 from fitted dynamic Zernike modes via unweighted OLS.
+
+    Restricts the regression strictly to well-resolved low radial orders `5 <= j <= min(j_max, j_fit_max)`
+    (default astigmatism, coma, and trefoil, excluding j = 4 defocus if static focus is unseparated and
+    excluding higher radial orders attenuated by MAP Wiener shrinkage).
+
+    Returns a JSON-serializable dict containing `r0_mm`, `d_over_r0`, `fwhm_kolm_arcsec`,
+    `empirical_variance`, `theoretical_variance`, and `fit_js`.
+    """
+    ap_mm = float(aperture_mm)
+    wl_nm = float(wavelength_nm)
+    j_cap = int(j_fit_max)
+    if not math.isfinite(ap_mm) or ap_mm <= 0.0:
+        raise ValueError(f'aperture_mm must be finite and > 0, got {aperture_mm!r}')
+    if not math.isfinite(wl_nm) or wl_nm <= 0.0:
+        raise ValueError(f'wavelength_nm must be finite and > 0, got {wavelength_nm!r}')
+    if j_cap < 5:
+        raise ValueError(f'j_fit_max must be >= 5, got {j_fit_max!r}')
+
+    if torch.is_tensor(modes_dynamic):
+        arr = modes_dynamic.detach().cpu().to(torch.float64).numpy()
+    else:
+        arr = np.asarray(modes_dynamic, dtype=np.float64)
+    js_list = [int(j) for j in js]
+    if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] != len(js_list):
+        raise ValueError(
+            f'modes_dynamic must have shape (K, {len(js_list)}) with K >= 2 frames, got {arr.shape}'
+        )
+    if not np.all(np.isfinite(arr)):
+        raise ValueError('modes_dynamic must contain finite values')
+
+    j_max = max(js_list)
+    upper = min(j_max, j_cap)
+    sel = np.array([(5 <= j <= upper) for j in js_list], dtype=bool)
+    if not np.any(sel):
+        raise ValueError(
+            f'js={js_list} contains no modes in the calibration window 5 <= j <= {upper}'
+        )
+
+    c_noll = np.diag(noll_covariance(js_list, d_over_r0=1.0))
+    emp_var = np.var(arr, axis=0, ddof=1)
+    slope = float(np.sum(emp_var[sel] * c_noll[sel]) / np.sum(c_noll[sel] ** 2))
+    if slope <= 0.0:
+        raise ValueError('empirical dynamic mode variance on 5 <= j <= j_fit_max must be strictly positive')
+
+    d_over_r0 = float(slope ** (3.0 / 5.0))
+    r0_mm = ap_mm / d_over_r0
+    fwhm_kolm_arcsec = float(0.98 * (wl_nm * 1e-9) / (r0_mm * 1e-3) / ARCSEC)
+
+    return {
+        'r0_mm': r0_mm,
+        'd_over_r0': d_over_r0,
+        'fwhm_kolm_arcsec': fwhm_kolm_arcsec,
+        'empirical_variance': emp_var.tolist(),
+        'theoretical_variance': (c_noll * (d_over_r0 ** (5.0 / 3.0))).tolist(),
+        'fit_js': [j for j, m in zip(js_list, sel) if m],
+    }
+
+
 __all__ = [
     'ARCSEC',
     'SpectralBand',
     'Telescope',
     'ciddor_refractivity',
+    'fit_r0_from_modes',
     'ideal_otf',
+    'noll_cholesky',
+    'noll_covariance',
     'noll_to_nm',
     'polychromatic_ideal_otf',
     'preset_bands',

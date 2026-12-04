@@ -294,14 +294,47 @@ diffraction cutoff marked.
 | `--zenith-angle`, `--dispersion-angle` | `0`, `0` | zenith distance $z$ ($0 \le z < 89^\circ$) and detector dispersion angle (deg) for geometric ADR |
 | `--pressure`, `--temperature` | `1006`, `20` | ambient dry-air pressure (hPa) and temperature (°C) for Ciddor (1996) refractivity |
 | `--wavelengths` | off (colour) / `550` (mono) | explicit monochromatic wavelength(s) in nm (`R,G,B` or single mono value; mutually exclusive with `--bandpass`) |
+| `--oversample` | `1` (`auto` in `huntsman`) | sub-pixel super-resolution factor $s$ (`auto` chooses minimal $s \ge 1$ keeping $c(\lambda_{\min}) / s < 0.48$) |
+| `--object-mode` | `unconstrained` (`positive` in `huntsman`) | `unconstrained` PCG, `positive` Fourier-preconditioned ADMM ($z \ge 0$), or `point` ($s^2 F_{\mathrm{init}}$ impulse for stellar PSF, $r_0$, and `--fit-adr` calibration) |
+| `--r0-mm` | off | Fried parameter $r_0$ (mm) activating Cholesky-whitened Noll (1976) static + dynamic wavefront priors (`--lam-static`, `--lam-temporal`) |
+| `--fit-photometry` | off | per-frame throughput $\alpha_k$ ($\langle\alpha\rangle = 1$) and sky offset $b_k$ via centred `float64` WLS |
+| `--floor-dn` | off | sky-subtracted floor threshold activating the left-censored Tobit negative log-likelihood |
+| `--target-cutoff-max` | off | optional upper spatial-frequency cap (cycles per native pixel) on the ideal target OTF |
+| `--block-size` | `1` (`25` in `huntsman`) | contiguous frame block size for speckle-decorrelated even/odd FRC splits |
+| `--preset` | off (`huntsman-200mm` in `huntsman`) | Huntsman Canon telephoto + ASI183MM presets (`huntsman-400mm`, `huntsman-200mm`, `huntsman-70mm`) |
 | `--target-aperture` | your aperture | see "The output image" |
 | `--no-align-channels` | off | keep the color channels as fitted (no dispersion correction) |
 | `--device` | auto | `cuda`, `mps` or `cpu` |
 
-**Pixel scale and sampling.** For each wavelength the program prints the diffraction cutoff D/λ in
-cycles per pixel. Above 0.5 the image is undersampled (finer detail than the pixels can record).
-That is handled correctly but limits what can be recovered. Above 1 the program refuses to run:
-the pixel scale is almost certainly wrong.
+**Pixel scale and super-resolution (`--oversample`).** For each wavelength the program prints the
+diffraction cutoff $D/\lambda$ in cycles per native pixel. Above 0.5 cycles/px the native camera
+grid is Nyquist-undersampled; passing `--oversample auto` (or an integer $s \ge 2$) evaluates the
+pupil, Zernike wavefronts, and latent object on an unaliased $(sN) \times (sN)$ sub-pixel grid and
+bins each model frame back to native pixels with an exact $s \times s$ detector boxcar average
+($1/s^2$ Parseval-consistent regularization and Euclidean adjoint).
+
+### Huntsman Telescope FITS & `.zip` captures (`unlucky-imaging huntsman`)
+
+Fast $f/2.8$ telephoto lenses (such as Macquarie University's Huntsman Pathfinder Canon 400 mm,
+200 mm, and 70 mm $f/2.8$ lenses with ZWO ASI183MM Pro $2.4\,\mu\mathrm{m}$ monochrome sensors,
+where $D/\lambda \approx 1.37\,\mathrm{cycles/px}$) can be reduced end-to-end from a FITS cube,
+directory of FITS frames, or SharpCap `.zip` archive without unpacking loose files:
+
+```bash
+unlucky-imaging huntsman Daytime_Antares_200mm.zip \
+    -o work/antares_200mm \
+    --preset huntsman-200mm --run-prefix Antares_small_200mm_3ms \
+    --crop-size 40 --target-mode star --sed antares \
+    --object-mode positive --r0-mm 32 --fit-photometry --frc
+```
+
+SharpCap `FILTER` headers are mapped automatically via `FILTER_MAP` to broadband Stieltjes passbands
+(`sloan_r`, `sloan_g`, `sloan_i`, `zwo_g`, `halpha`, `sii`, `luminance`), saturation masks remain
+undilated (`--sat-dilate 0`) for anti-blooming Sony IMX183 sensors, and `--frc` uses 25-frame
+block-interleaved halves (`--block-size 25`) to avoid sub-10 ms atmospheric speckle correlation
+inflation, reporting spatial frequencies in cycles per native pixel. For pure stellar wavefront,
+Fried $r_0$, and intra-band atmospheric dispersion calibration, pass `--object-mode point` (with
+optional `--fit-adr`).
 
 ## Run time
 

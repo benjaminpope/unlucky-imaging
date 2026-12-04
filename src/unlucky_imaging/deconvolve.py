@@ -1,37 +1,14 @@
 """Full-frame deconvolution: tile the aligned stack into patches, run MFBD on each, blend.
 
-Input is the output directory of `prep.prepare`: `aligned_stack.npy` (K frames, sharpest first,
-aligned by integer shifts only and never resampled) and `prep.json` (camera type, Bayer pattern,
-sky level and noise calibration).
+Input is the output directory of `prep.prepare` or `huntsman.prepare_fits_run`: `aligned_stack.npy`
+(K frames, aligned by integer shifts only and never resampled) and `prep.json` (camera type, Bayer
+pattern, sky level and noise calibration), plus optional Huntsman per-frame `sky_k.npy`,
+`sigma_cube.npy`, and `valid_mask.npy`.
 
-Tiling: square patches of `patch` px on a grid with step `stride` px (stride < patch, so patches
-overlap). For a color camera every patch origin is even, so all patches share the same Bayer
-pattern. Patches whose mean signal is below `signal_threshold` (on a 0-1 scale between the
-faintest and brightest patch) are sky and are not deconvolved.
-
-Blending: each restored patch is weighted by a raised-cosine (sin^2) window over its interior and
-zero on its `border`, where the periodic model is not constrained by data. Where active patches
-meet inactive ones, the result fades into the plain mean of the frames with a coverage weight
-alpha = (sum of active-patch weights) / (sum of all patch weights), which avoids steps at the edge
-of the deconvolved region.
-
-Channel alignment: for a color camera the restored channels are moved onto green by a rigid
-sub-pixel shift measured on the blended target (align.py). This removes atmospheric dispersion,
-which the per-channel objects absorb during the fit.
-
-Outputs (in out_dir, stem = 'mfbd' + tag + '_even'/'_odd' when a half is selected):
-  {stem}_target.tif   the restored image through an ideal telescope (see solver.py), float32,
-                      linear, channels aligned, scaled so the planet's 99.9th percentile is 1. RGB
-                      for a color camera, single plane for monochrome.
-  {stem}.npz          unscaled target and object images (C, H, W, channels aligned), plain mean
-                      (not aligned), coverage alpha, frame indices used, wavelengths and cutoffs,
-                      channel shifts, chi^2/N history per patch, and the sharpest frame with its
-                      blended forward model and noise sigma (raw mosaic) for the residual plot.
-  {stem}_patches.csv  per-patch chi^2/N (raw, first and last iteration), wavefront rms, shift
-                      rms and run time.
-  {stem}.json         parameters and a summary of the run.
-  {stem}_comparison.png, {stem}_loss.png   diagnostic figures (plots.py), written at the end.
-Results are rewritten after every patch, so an interrupted run still leaves a usable image.
+Supports both native-sampling (`oversample=1`) planetary video and super-resolved (`oversample > 1`
+or `'auto'`) Nyquist-undersampled captures, non-negative ADMM (`object_mode='positive'`), frozen
+point-source wavefront/ADR calibration (`object_mode='point'`), Cholesky-whitened Noll (1976)
+static + dynamic priors (`r0_mm`), and speckle-decorrelated block-interleaved FRC (`block_size > 1`).
 """
 import csv
 import json
@@ -45,10 +22,18 @@ import torch
 
 from . import __version__
 from .align import align_channels
-from .bandpass import ARCSEC, ciddor_refractivity, resolve_bandpass, validate_zenith_deg
+from .bandpass import (
+    ARCSEC,
+    PRESET_NAMES,
+    _PRESET_ALIASES,
+    ciddor_refractivity,
+    resolve_bandpass,
+    validate_zenith_deg,
+)
 from .cfa import bilinear_demosaic, channel_masks
+from .huntsman import block_interleaved_indices
 from .optics import Telescope
-from .solver import PatchMFBD, estimate_shifts, select_device
+from .solver import PatchMFBD, estimate_shifts, resolve_oversample, select_device
 
 DEFAULT_WAVELENGTHS = {'bayer': (650.0, 530.0, 460.0), 'mono': (550.0,)}
 
@@ -162,17 +147,17 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
                cg_iter=25, mu=1e-3, target_aperture_mm=None, signal_threshold=0.1, device=None,
                align=True, plots=True, log=print, bandpass=None, n_wavelengths='auto',
                sed='solar', adr='auto', zenith_deg=0.0, dispersion_deg=0.0,
-               pressure_hpa=1006.0, temp_c=20.0):
+               pressure_hpa=1006.0, temp_c=20.0, oversample: int | str = 1,
+               object_mode: str = 'unconstrained', r0_mm: float | None = None,
+               lam_static: float = 0.4, lam_temporal: float = 0.0,
+               fit_photometry: bool = False, floor_dn: float | None = None,
+               target_cutoff_max_cyc_px: float | None = None, tv_weight: float = 0.0,
+               fit_adr: bool = False, block_size: int = 1):
     """Deconvolve the aligned stack in `prep_dir` patch by patch; returns a summary dict.
 
-    n_frames: use the n sharpest frames (default all). half: 'all', or 'even'/'odd' to use every
-    other frame (two independent reconstructions for the Fourier ring correlation check).
-    bandpass: broadband filter preset (default 'bayer_starvis' for Bayer colour when wavelengths_nm
-    is omitted), path to a two-column throughput CSV, or SpectralBand(s).
-    adr: 'auto' (global 3-channel Ciddor regression on Bayer; geometric when zenith_deg > 0 on mono),
-    'geometry' (from zenith_deg, dispersion_deg), or 'off'.
-    align: rigidly align the output color channels to green (color cameras).
-    plots: write the diagnostic figures at the end.
+    n_frames: use the n sharpest frames (default all). half: 'all', or 'even'/'odd' to use half
+    the frames (`block_size=1` interleaves single frames; `block_size > 1` interleaves contiguous
+    temporal blocks via `block_interleaved_indices` for speckle-decorrelated high-fps FRC).
     """
     prep_dir = pathlib.Path(prep_dir)
     out_dir = pathlib.Path(out_dir) if out_dir else prep_dir
@@ -183,23 +168,61 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     pattern = meta.get('pattern') if bayer else None
     C = 3 if bayer else 1
     z_deg = validate_zenith_deg(zenith_deg)
-    ciddor_refractivity(550.0, pressure_hpa=pressure_hpa, temp_c=temp_c)  # validate (P, T) upfront
+    ciddor_refractivity(550.0, pressure_hpa=pressure_hpa, temp_c=temp_c)
+
+    bsize = int(block_size)
+    if bsize < 1:
+        raise ValueError(f'block_size must be >= 1, got {block_size}')
+
+    # Auto-wire FILTER_MAP bandpass on Huntsman FITS runs when neither bandpass nor wavelengths_nm was given
+    huntsman_meta = meta.get('huntsman') if isinstance(meta.get('huntsman'), dict) else None
+    if bandpass is None and wavelengths_nm is None and huntsman_meta is not None:
+        h_filt = huntsman_meta.get('filter_name')
+        if isinstance(h_filt, str) and (h_filt in PRESET_NAMES or h_filt in _PRESET_ALIASES):
+            bandpass = h_filt
+
+    H_stack, W_stack = int(stack.shape[1]), int(stack.shape[2])
+    patch, stride, border = int(patch), int(stride), int(border)
+    if huntsman_meta is not None and patch > min(H_stack, W_stack):
+        orig_patch = patch
+        patch = min(orig_patch, H_stack, W_stack)
+        if bayer:
+            patch = (patch // 2) * 2
+        border = min(border, max(1 if patch >= 4 else 0, round(border * patch / max(orig_patch, 1))),
+                     max(0, (patch - 1) // 2))
+        max_interior = max(1, patch - 2 * border)
+        raw_stride = max(1, min(round(stride * patch / max(orig_patch, 1)), max_interior))
+        stride = max(2, (raw_stride // 2) * 2) if bayer else raw_stride
+
+    if patch < 1 or stride < 1 or border < 0:
+        raise ValueError(f'patch ({patch}) and stride ({stride}) must be >= 1 and border ({border}) >= 0')
+    if 2 * border >= patch:
+        raise ValueError(f'2 * border ({2 * border}) must be < patch ({patch}) so the patch interior is non-empty')
+    if (H_stack > patch or W_stack > patch) and stride > patch - 2 * border:
+        raise ValueError(
+            f'stride ({stride}) must be <= patch - 2 * border ({patch - 2 * border}) on multi-patch '
+            f'{H_stack}x{W_stack} stacks so raised-cosine blend weights overlap without zero-weight seams'
+        )
     if bayer and (patch % 2 or stride % 2):
         raise ValueError('patch and stride must be even for a color camera (keeps the Bayer pattern)')
-    # Pilot z=0 band resolution validates bandpass/wavelengths_nm upfront and supplies n_bar_c on Bayer
+
     pilot_bands = resolve_bandpass(bandpass=bandpass, wavelengths_nm=wavelengths_nm, camera=meta['camera'],
                                    n_wavelengths=n_wavelengths, sed=sed, aperture_mm=telescope.aperture_mm,
                                    zenith_deg=0.0, pressure_hpa=pressure_hpa, temp_c=temp_c)
     device = select_device(device)
 
     idx = np.arange(stack.shape[0] if n_frames is None else min(n_frames, stack.shape[0]))
-    if half == 'even':
-        idx = idx[0::2]
-    elif half == 'odd':
-        idx = idx[1::2]
+    if half in ('even', 'odd'):
+        if bsize == 1:
+            idx = idx[0::2] if half == 'even' else idx[1::2]
+        else:
+            ev_i, od_i = block_interleaved_indices(len(idx), block_size=bsize)
+            idx = idx[ev_i] if half == 'even' else idx[od_i]
     elif half != 'all':
         raise ValueError("half must be 'all', 'even' or 'odd'")
-    K, H, W = len(idx), stack.shape[1], stack.shape[2]
+    if len(idx) == 0:
+        raise ValueError(f'selected frame subset ({half}, block_size={bsize}) is empty')
+    K, H, W = len(idx), H_stack, W_stack
 
     sky = _per_channel(meta.get('sky', 0.0), C, 'sky level')
     gain = _per_channel(meta['noise']['gain'], C, 'gain')
@@ -207,16 +230,53 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     masks_full = channel_masks(pattern, (H, W)) if bayer else np.ones((1, H, W), np.float32)
     sky_map = (masks_full * sky[:, None, None]).sum(0).astype(np.float32)
 
+    sky_k_path = prep_dir / 'sky_k.npy'
+    sigma_path = prep_dir / 'sigma_cube.npy'
+    valid_path = prep_dir / 'valid_mask.npy'
+    sky_k_sel = np.load(sky_k_path)[idx].astype(np.float32) if sky_k_path.exists() else None
+    sigma_mmap = np.load(sigma_path, mmap_mode='r') if sigma_path.exists() else None
+    valid_mmap = np.load(valid_path, mmap_mode='r') if valid_path.exists() else None
+
+    eff_floor: float | np.ndarray | None
+    if floor_dn is None:
+        fl_info = huntsman_meta.get('floor_clipping') if huntsman_meta is not None else None
+        if isinstance(fl_info, dict) and fl_info.get('is_clipped'):
+            f_val = float(fl_info.get('effective_threshold', fl_info['floor_value']))
+            if sky_k_sel is not None:
+                eff_floor = f_val - sky_k_sel.astype(np.float64)
+            else:
+                eff_floor = f_val - float(sky[0])
+        else:
+            eff_floor = None
+    else:
+        fl_arr = np.asarray(floor_dn, dtype=np.float64)
+        if fl_arr.ndim == 0:
+            eff_floor = float(fl_arr)
+        elif fl_arr.ndim == 1 and fl_arr.shape == (K,):
+            eff_floor = fl_arr
+        elif fl_arr.ndim == 1 and fl_arr.shape == (stack.shape[0],):
+            eff_floor = fl_arr[idx]
+        else:
+            raise ValueError(f'floor_dn must be a scalar or length {K} (or {stack.shape[0]}), got {fl_arr.shape}')
+
     # Plain mean of the selected frames (chunked to bound memory), sky subtracted
     mean = np.zeros((H, W))
     for lo in range(0, K, 256):
-        mean += np.asarray(stack[idx[lo:lo + 256]], np.float64).sum(0)
-    mean = (mean / K).astype(np.float32) - sky_map
+        chunk_raw = np.asarray(stack[idx[lo:lo + 256]], np.float64)
+        if sky_k_sel is not None:
+            mean += (chunk_raw - sky_k_sel[lo:lo + 256, None, None]).sum(0)
+        else:
+            mean += chunk_raw.sum(0)
+    mean = (mean / K).astype(np.float32)
+    if sky_k_sel is None:
+        mean = mean - sky_map
     fill = bilinear_demosaic(mean, pattern).numpy() if bayer else mean[None]
 
     adr_vec = _resolve_adr_vector(adr, bayer, fill, pilot_bands, telescope.pixel_scale_arcsec,
                                   z_deg, dispersion_deg, pressure_hpa, temp_c)
     z_eff = min(math.degrees(math.atan(math.hypot(*adr_vec))), 88.99) if adr_vec is not None else 0.0
+    if fit_adr and n_wavelengths == 'auto':
+        z_eff = max(z_eff, z_deg, 60.0)
     bands = (pilot_bands if z_eff == 0.0 else
              resolve_bandpass(bandpass=bandpass, wavelengths_nm=wavelengths_nm, camera=meta['camera'],
                               n_wavelengths=n_wavelengths, sed=sed, aperture_mm=telescope.aperture_mm,
@@ -225,15 +285,21 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     cut_pairs = [telescope.band_cutoff(b) for b in bands]
     cut = [c_e for c_e, _ in cut_pairs]
     cut_max = [c_m for _, c_m in cut_pairs]
-    if max(cut_max) >= 1.0:
-        raise ValueError(f'diffraction cutoff {max(cut_max):.2f} cycles/px >= 1: the pixel scale is too coarse '
-                         'for this aperture and wavelength (check the telescope parameters)')
 
-    log(f'{K} frames ({half}), {H}x{W} px, {meta["camera"]}{" " + pattern if bayer else ""}, device {device}')
+    s_eff = resolve_oversample(oversample, max(cut_max))
+    if max(cut_max) / s_eff >= 1.0:
+        raise ValueError(f'diffraction cutoff {max(cut_max):.2f} cycles/px >= {s_eff}.0: the pixel scale is too coarse '
+                         'for this aperture and wavelength (pass oversample="auto" or check telescope parameters)')
+
+    eff_target_cap = float(target_cutoff_max_cyc_px) if target_cutoff_max_cyc_px is not None else None
+
+    log(f'{K} frames ({half}), {H}x{W} px (oversample s={s_eff}), {meta["camera"]}'
+        f'{" " + pattern if bayer else ""}, mode={object_mode}, device {device}')
     m_counts = ', '.join(f'{b.name} (M={len(b.wavelengths_nm)}, eff={b.effective_wavelength_nm:.0f} nm)' for b in bands)
     log('bands ' + m_counts + ' -> cutoff D/lambda '
         + ', '.join(f'{c:.3f}' for c in cut) + ' cycles/px'
-        + (' (undersampled: cutoff > 0.5)' if max(cut_max) > 0.5 else ''))
+        + (f' (fine cutoff <= {max(cut_max)/s_eff:.3f} cyc/fine-px)' if s_eff > 1
+           else (' (undersampled: cutoff > 0.5)' if max(cut_max) > 0.5 else '')))
     if adr_vec is not None:
         log(f'intra-band ADR active: kappa = ({adr_vec[0]:+.3f}, {adr_vec[1]:+.3f})')
 
@@ -241,27 +307,56 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     xs = patch_origins(W, patch, stride, bayer)
     lum = fill.mean(0)
     sig = np.array([[lum[y:y + patch, x:x + patch].mean() for x in xs] for y in ys])
-    sig = (sig - sig.min()) / (sig.max() - sig.min() + 1e-12)
-    active = [(y, x) for i, y in enumerate(ys) for j, x in enumerate(xs) if sig[i, j] > signal_threshold]
-    log(f'{len(ys) * len(xs)} patches of {patch} px (stride {stride}), {len(active)} contain the planet')
+    sig_norm = (sig - sig.min()) / (sig.max() - sig.min() + 1e-12)
+    if object_mode == 'point':
+        best_flat = int(np.argmax(sig))
+        bi, bj = divmod(best_flat, len(xs))
+        active = [(ys[bi], xs[bj])]
+    else:
+        active = [(y, x) for i, y in enumerate(ys) for j, x in enumerate(xs) if sig_norm[i, j] > signal_threshold]
+        if not active and len(ys) == 1 and len(xs) == 1:
+            active = [(ys[0], xs[0])]
+    log(f'{len(ys) * len(xs)} patches of {patch} px (stride {stride}), {len(active)} active')
 
-    wpatch = blend_weight(patch, border)
-    w_all = np.zeros((H, W))
+    Hf, Wf = s_eff * H, s_eff * W
+    patch_f, border_f = s_eff * patch, s_eff * border
+    wpatch_nat = blend_weight(patch, border)
+    wpatch_fine = wpatch_nat if s_eff == 1 else blend_weight(patch_f, border_f)
+    w_all_fine = np.zeros((Hf, Wf))
     for y in ys:
         for x in xs:
-            w_all[y:y + patch, x:x + patch] += wpatch
-    acc = dict(t=np.zeros((C, H, W)), o=np.zeros((C, H, W)), m=np.zeros((H, W)), w_act=np.zeros((H, W)),
-               w_all=w_all)
-    masks_patch = masks_full[:, :patch, :patch]  # identical for every (even) origin
+            w_all_fine[s_eff * y:s_eff * y + patch_f, s_eff * x:s_eff * x + patch_f] += wpatch_fine
+
+    acc = dict(
+        t=np.zeros((C, Hf, Wf)),
+        o=np.zeros((C, Hf, Wf)),
+        m=np.zeros((H, W)),
+        w_act=np.zeros((Hf, Wf)),
+        w_all=w_all_fine,
+        w_act_nat=np.zeros((H, W)),
+    )
+    masks_patch = masks_full[:, :patch, :patch]
     planet = lum > 0.1 * lum.max()
-    # Sharpest frame used and its noise sigma (solver's model: variance from the temporal mean), for
-    # the data-vs-model residual plot; acc['m'] accumulates its blended forward model
-    frame0 = np.asarray(stack[idx[0]], np.float32) - sky_map
-    var_map = (masks_full * (gain[:, None, None] * np.clip(mean, 0, None)[None] + rvar[:, None, None])).sum(0)
+
+    if sky_k_sel is not None:
+        frame0 = np.asarray(stack[idx[0]], np.float32) - sky_k_sel[0]
+    else:
+        frame0 = np.asarray(stack[idx[0]], np.float32) - sky_map
+
+    if sigma_mmap is not None:
+        sigma0 = np.asarray(sigma_mmap[idx[0]], np.float32)
+    else:
+        var_map = (masks_full * (gain[:, None, None] * np.clip(mean, 0, None)[None] + rvar[:, None, None])).sum(0)
+        sigma0 = np.sqrt(var_map).astype(np.float32)
+    valid_mask0 = np.asarray(valid_mmap[idx[0]], bool) if valid_mmap is not None else None
+
     video_idx = meta.get('frame_indices')
-    diag = dict(frame0=frame0, sigma0=np.sqrt(var_map).astype(np.float32), frame0_index=int(idx[0]),
+    diag = dict(frame0=frame0, sigma0=sigma0, valid_mask0=valid_mask0, frame0_index=int(idx[0]),
                 frame0_video_index=int(video_idx[idx[0]]) if video_idx else -1, chi2_history=[], patch_yx=[])
-    shift_only_outer = 3
+    if (object_mode == 'point' or r0_mm is not None) and n_outer > 0:
+        shift_only_outer = min(3, max(1, n_outer // 3) if n_outer >= 3 else n_outer - 1)
+    else:
+        shift_only_outer = 3
 
     stem = f'mfbd{tag}' + ('' if half == 'all' else f'_{half}')
     bands_meta = [
@@ -269,7 +364,7 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
              effective_wavelength_nm=b.effective_wavelength_nm, min_wavelength_nm=b.min_wavelength_nm)
         for b in bands
     ]
-    adr_mode = adr if isinstance(adr, str) else ('off' if adr is None or adr is False else 'custom')
+    adr_mode = 'fit' if fit_adr else (adr if isinstance(adr, str) else ('off' if adr is None or adr is False else 'custom'))
     params = dict(version=__version__, prep_dir=str(prep_dir.resolve()), camera=meta['camera'], pattern=pattern,
                   telescope=dict(aperture_mm=telescope.aperture_mm, obstruction_mm=telescope.obstruction_mm,
                                  pixel_scale_arcsec=telescope.pixel_scale_arcsec),
@@ -278,29 +373,94 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
                   adr_vec=list(adr_vec) if adr_vec is not None else None,
                   zenith_deg=float(zenith_deg), dispersion_deg=float(dispersion_deg),
                   pressure_hpa=float(pressure_hpa), temp_c=float(temp_c),
+                  oversample=int(s_eff), object_mode=str(object_mode), block_size=int(bsize),
+                  r0_mm=float(r0_mm) if r0_mm is not None else None,
+                  lam_static=float(lam_static), lam_temporal=float(lam_temporal),
+                  fit_photometry=bool(fit_photometry),
+                  floor_dn=float(np.mean(eff_floor)) if eff_floor is not None else None,
+                  target_cutoff_max_cyc_px=eff_target_cap, tv_weight=float(tv_weight),
                   n_frames=K, half=half, patch=patch, stride=stride, border=border, j_max=j_max,
                   n_outer=n_outer, cg_iter=cg_iter, mu=mu, shift_only_outer=shift_only_outer,
                   target_aperture_mm=target_aperture_mm or telescope.aperture_mm,
                   signal_threshold=signal_threshold, device=str(device), sky=sky.tolist(),
-                  gain=gain.tolist(), read_variance=rvar.tolist(), align_channels=bool(align and bayer))
+                  gain=gain.tolist(), read_variance=rvar.tolist(), align_channels=bool(align and bayer),
+                  r0_estimate=None)
+
+    prep_res_shifts = None
+    if 'residual_shifts' in meta and meta['residual_shifts'] is not None:
+        rs_all = np.asarray(meta['residual_shifts'], dtype=np.float32)
+        if rs_all.ndim == 2 and rs_all.shape[0] >= int(idx.max()) + 1:
+            prep_res_shifts = rs_all[idx]
+
     rows = []
+    wf_records = []
+    best_r0_flux = -math.inf
     t_start = time.time()
     for n, (y, x) in enumerate(active):
         t0 = time.time()
-        frames = np.asarray(stack[idx, y:y + patch, x:x + patch], np.float32) - sky_map[y:y + patch, x:x + patch]
+        raw_patch = np.asarray(stack[idx, y:y + patch, x:x + patch], np.float32)
+        if sky_k_sel is not None:
+            frames = raw_patch - sky_k_sel[:, None, None]
+        else:
+            frames = raw_patch - sky_map[y:y + patch, x:x + patch]
+        sig_patch = np.asarray(sigma_mmap[idx, y:y + patch, x:x + patch], np.float32) if sigma_mmap is not None else None
+        val_patch = np.asarray(valid_mmap[idx, y:y + patch, x:x + patch], bool) if valid_mmap is not None else None
+
         frames_t = torch.as_tensor(frames)
-        # Initial shifts from cross-correlating each frame with the mean (demosaiced luminance for color)
         reg_img = bilinear_demosaic(frames_t, pattern).mean(-3) if bayer else frames_t
-        init = estimate_shifts(reg_img, reg_img.mean(0))
-        dec = PatchMFBD(frames_t, masks_patch, telescope, bands=bands, gain=gain, read_variance=rvar, j_max=j_max,
-                        border=border, target_aperture_mm=target_aperture_mm, device=device,
-                        adr_vec=adr_vec, pressure_hpa=pressure_hpa, temp_c=temp_c)
+        sig_bg = (float(np.median(sig_patch)) if sig_patch is not None
+                  else float(np.mean(np.sqrt(rvar))))
+        if prep_res_shifts is not None and float(reg_img.mean(0).max()) < 5.0 * sig_bg / math.sqrt(max(K, 1)):
+            init = torch.as_tensor(prep_res_shifts, dtype=torch.float32)
+        else:
+            init = estimate_shifts(reg_img, reg_img.mean(0))
+
+        dec = PatchMFBD(
+            frames_t, masks_patch, telescope, bands=bands, gain=gain, read_variance=rvar,
+            j_max=j_max, border=border, target_aperture_mm=target_aperture_mm, device=device,
+            adr_vec=adr_vec, pressure_hpa=pressure_hpa, temp_c=temp_c,
+            oversample=s_eff, object_mode=object_mode, sigma_map=sig_patch, valid_mask=val_patch,
+            fit_photometry=fit_photometry, floor_dn=eff_floor,
+            r0_mm=r0_mm, lam_static=lam_static, lam_temporal=lam_temporal,
+            target_cutoff_max_cyc_px=eff_target_cap, fit_adr=fit_adr,
+        )
         dec.shifts = (init - init.mean(0)).to(dec.device)
-        hist = dec.run(n_outer=n_outer, cg_iter=cg_iter, mu=mu, shift_only_outer=shift_only_outer)
-        acc['t'][:, y:y + patch, x:x + patch] += dec.target_image().cpu().numpy() * wpatch
-        acc['o'][:, y:y + patch, x:x + patch] += dec.obj.cpu().numpy() * wpatch
-        acc['m'][y:y + patch, x:x + patch] += dec.model_frame(0).cpu().numpy() * wpatch
-        acc['w_act'][y:y + patch, x:x + patch] += wpatch
+
+        hist = dec.run(n_outer=n_outer, cg_iter=cg_iter, mu=mu, shift_only_outer=shift_only_outer,
+                       tv_weight=tv_weight)
+
+        yf, xf = s_eff * y, s_eff * x
+        acc['t'][:, yf:yf + patch_f, xf:xf + patch_f] += dec.target_image().cpu().numpy() * wpatch_fine
+        acc['o'][:, yf:yf + patch_f, xf:xf + patch_f] += dec.obj.cpu().numpy() * wpatch_fine
+        acc['w_act'][yf:yf + patch_f, xf:xf + patch_f] += wpatch_fine
+        acc['m'][y:y + patch, x:x + patch] += dec.model_frame(0).cpu().numpy() * wpatch_nat
+        acc['w_act_nat'][y:y + patch, x:x + patch] += wpatch_nat
+
+        if fit_adr and dec.adr_vec is not None:
+            params['adr_vec'] = [float(dec.adr_vec[0]), float(dec.adr_vec[1])]
+
+        if (r0_mm is not None or object_mode == 'point') and K >= 2:
+            wf_records.append(dict(
+                yx=(int(y), int(x)),
+                js=np.asarray(dec.js, dtype=np.int64),
+                modes_static=dec.modes_static.detach().cpu().numpy(),
+                modes_dynamic=dec.modes_dynamic.detach().cpu().numpy(),
+                modes=dec.modes.detach().cpu().numpy(),
+                shifts=dec.shifts.detach().cpu().numpy(),
+                alpha=dec.alpha.detach().cpu().numpy(),
+                b=dec.b.detach().cpu().numpy(),
+            ))
+            cal_cols = [i for i, j in enumerate(dec.js) if 5 <= j <= 10]
+            if cal_cols:
+                dyn_arr = (dec.modes_dynamic if r0_mm is not None
+                           else (dec.modes - dec.modes.mean(dim=0, keepdim=True))).detach().cpu().to(torch.float64).numpy()
+                if not np.all(np.isfinite(dyn_arr)):
+                    raise ValueError('fitted dynamic Zernike modes contain non-finite values')
+                patch_flux = float(lum[y:y + patch, x:x + patch].mean())
+                if float(np.sum(np.var(dyn_arr[:, cal_cols], axis=0, ddof=1))) > 0.0 and patch_flux > best_r0_flux:
+                    best_r0_flux = patch_flux
+                    params['r0_estimate'] = dict(dec.estimate_r0(), patch_yx=[int(y), int(x)])
+
         diag['chi2_history'].append(hist)
         diag['patch_yx'].append((y, x))
         rows.append(dict(y=y, x=x, chi2_first=round(hist[0], 4), chi2=round(hist[-1], 4),
@@ -310,9 +470,9 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
         log(f'patch {n + 1}/{len(active)} at (y={y}, x={x}): chi2/N {hist[0]:.2f} -> {hist[-1]:.2f}, '
             f'{time.time() - t0:.0f} s (elapsed {elapsed / 60:.1f} min, '
             f'~{elapsed / (n + 1) * (len(active) - n - 1) / 60:.1f} min left)')
-        _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, elapsed)
+        _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, elapsed, s_eff, wf_records)
     if not active:
-        _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, 0.0)
+        _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, 0.0, s_eff, wf_records)
     summary = json.loads((out_dir / f'{stem}.json').read_text())
     if bayer and align:
         log('channel offsets from G (dy, dx) px, removed: '
@@ -326,18 +486,25 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     return summary
 
 
-def _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, elapsed):
+def _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, elapsed, s_eff=1, wf_records=None):
     """Blend what has been restored so far, align the channels and write all outputs."""
     w_act, w_all = acc['w_act'], acc['w_all']
-    alpha = np.where(w_all > 1e-6, w_act / np.maximum(w_all, 1e-12), 0.0)
-    norm = np.maximum(w_act, 1e-12)
-    target = alpha * acc['t'] / norm + (1 - alpha) * fill
-    obj = alpha * acc['o'] / norm + (1 - alpha) * fill
+    w_act_nat = acc['w_act_nat']
+    fill_fine = fill if s_eff == 1 else np.repeat(np.repeat(fill, s_eff, axis=-2), s_eff, axis=-1)
+    planet_fine = planet if s_eff == 1 else np.repeat(np.repeat(planet, s_eff, axis=0), s_eff, axis=1)
+
+    alpha = np.where(w_all > 1e-11, w_act / np.maximum(w_all, 1e-12), 0.0)
+    norm_fine = np.maximum(w_act, 1e-12)
+    norm_nat = np.maximum(w_act_nat, 1e-12)
+    target = alpha * acc['t'] / norm_fine + (1 - alpha) * fill_fine
+    obj = alpha * acc['o'] / norm_fine + (1 - alpha) * fill_fine
+
     shifts = np.zeros((target.shape[0], 2))
     if params['align_channels']:
-        target, shifts = align_channels(target, ref=1)
-        obj, _ = align_channels(obj, shifts=shifts)
-    model0 = np.where(w_act > 1e-6, acc['m'] / norm, np.nan)  # NaN where no patch was deconvolved
+        target, shifts_fine = align_channels(target, ref=1)
+        obj, _ = align_channels(obj, shifts=shifts_fine)
+        shifts = shifts_fine / float(s_eff)
+    model0 = np.where(w_act_nat > 1e-6, acc['m'] / norm_nat, np.nan)
     hist = np.asarray(diag['chi2_history'], np.float32).reshape(len(diag['chi2_history']), -1)
     m_max = max(len(b['wavelengths_nm']) for b in params['bands'])
     band_lams = np.zeros((len(params['bands']), m_max), dtype=np.float64)
@@ -348,26 +515,48 @@ def _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, ela
         band_wts[c_i, :k_m] = b_meta['weights']
     adr_arr = (np.asarray(params['adr_vec'], dtype=np.float64)
                if params['adr_vec'] is not None else np.zeros(2, dtype=np.float64))
-    np.savez(out_dir / f'{stem}.npz', target=target.astype(np.float32), object=obj.astype(np.float32),
-             mean=fill.astype(np.float32), alpha=alpha.astype(np.float32), frames=idx,
-             wavelengths_nm=np.asarray(params['wavelengths_nm']),
-             cutoff_cycles_per_px=np.asarray(params['cutoff_cycles_per_px']),
-             cutoff_max_cycles_per_px=np.asarray(params['cutoff_max_cycles_per_px']),
-             band_names=np.asarray([b['name'] for b in params['bands']]),
-             band_wavelengths_nm=band_lams, band_weights=band_wts,
-             band_effective_wavelengths_nm=np.asarray([b['effective_wavelength_nm'] for b in params['bands']]),
-             band_min_wavelengths_nm=np.asarray([b['min_wavelength_nm'] for b in params['bands']]),
-             adr_vec=adr_arr, adr_active=np.bool_(params['adr_vec'] is not None),
-             channel_shifts=shifts,
-             chi2_history=hist, patch_yx=np.asarray(diag['patch_yx'], int).reshape(-1, 2),
-             frame0=diag['frame0'], model0=model0.astype(np.float32), sigma0=diag['sigma0'],
-             frame0_index=diag['frame0_index'], frame0_video_index=diag['frame0_video_index'])
+
+    npz_payload = dict(
+        target=target.astype(np.float32), object=obj.astype(np.float32),
+        mean=fill.astype(np.float32), alpha=alpha.astype(np.float32), frames=idx,
+        oversample=np.int64(s_eff),
+        object_mode=np.asarray(params['object_mode']),
+        wavelengths_nm=np.asarray(params['wavelengths_nm']),
+        cutoff_cycles_per_px=np.asarray(params['cutoff_cycles_per_px']),
+        cutoff_max_cycles_per_px=np.asarray(params['cutoff_max_cycles_per_px']),
+        band_names=np.asarray([b['name'] for b in params['bands']]),
+        band_wavelengths_nm=band_lams, band_weights=band_wts,
+        band_effective_wavelengths_nm=np.asarray([b['effective_wavelength_nm'] for b in params['bands']]),
+        band_min_wavelengths_nm=np.asarray([b['min_wavelength_nm'] for b in params['bands']]),
+        adr_vec=adr_arr, adr_active=np.bool_(params['adr_vec'] is not None),
+        channel_shifts=shifts,
+        chi2_history=hist, patch_yx=np.asarray(diag['patch_yx'], int).reshape(-1, 2),
+        frame0=diag['frame0'], model0=model0.astype(np.float32), sigma0=diag['sigma0'],
+        frame0_index=diag['frame0_index'], frame0_video_index=diag['frame0_video_index'],
+    )
+    if diag.get('valid_mask0') is not None:
+        npz_payload['valid_mask0'] = np.asarray(diag['valid_mask0'], bool)
+    np.savez(out_dir / f'{stem}.npz', **npz_payload)
+
+    if wf_records:
+        np.savez(
+            out_dir / f'{stem}_wavefronts.npz',
+            patch_yx=np.asarray([r['yx'] for r in wf_records], dtype=np.int64),
+            js=wf_records[0]['js'],
+            modes_static=np.stack([r['modes_static'] for r in wf_records], axis=0),
+            modes_dynamic=np.stack([r['modes_dynamic'] for r in wf_records], axis=0),
+            modes=np.stack([r['modes'] for r in wf_records], axis=0),
+            shifts=np.stack([r['shifts'] for r in wf_records], axis=0),
+            alpha=np.stack([r['alpha'] for r in wf_records], axis=0),
+            b=np.stack([r['b'] for r in wf_records], axis=0),
+        )
+
     if rows:
         with open(out_dir / f'{stem}_patches.csv', 'w', newline='') as f:
             wr = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
             wr.writeheader()
             wr.writerows(rows)
-    scale = float(np.percentile(target[:, planet], 99.9)) if planet.any() else float(target.max())
+    scale = float(np.percentile(target[:, planet_fine], 99.9)) if planet_fine.any() else float(target.max())
     img = target / (scale if scale > 0 else 1.0)
     if bayer:
         tifffile.imwrite(out_dir / f'{stem}_target.tif', np.moveaxis(img, 0, -1).astype(np.float32), photometric='rgb')
