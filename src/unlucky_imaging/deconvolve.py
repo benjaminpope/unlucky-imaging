@@ -223,6 +223,28 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     sigma_mmap = np.load(sigma_path, mmap_mode='r') if sigma_path.exists() else None
     valid_mmap = np.load(valid_path, mmap_mode='r') if valid_path.exists() else None
 
+    eff_floor: float | np.ndarray | None
+    if floor_dn is None:
+        fl_info = huntsman_meta.get('floor_clipping') if huntsman_meta is not None else None
+        if isinstance(fl_info, dict) and fl_info.get('is_clipped'):
+            f_val = float(fl_info['floor_value'])
+            if sky_k_sel is not None:
+                eff_floor = f_val - sky_k_sel.astype(np.float64)
+            else:
+                eff_floor = f_val - float(sky[0])
+        else:
+            eff_floor = None
+    else:
+        fl_arr = np.asarray(floor_dn, dtype=np.float64)
+        if fl_arr.ndim == 0:
+            eff_floor = float(fl_arr)
+        elif fl_arr.ndim == 1 and fl_arr.shape == (K,):
+            eff_floor = fl_arr
+        elif fl_arr.ndim == 1 and fl_arr.shape == (stack.shape[0],):
+            eff_floor = fl_arr[idx]
+        else:
+            raise ValueError(f'floor_dn must be a scalar or length {K} (or {stack.shape[0]}), got {fl_arr.shape}')
+
     # Plain mean of the selected frames (chunked to bound memory), sky subtracted
     mean = np.zeros((H, W))
     for lo in range(0, K, 256):
@@ -344,7 +366,7 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
                   r0_mm=float(r0_mm) if r0_mm is not None else None,
                   lam_static=float(lam_static), lam_temporal=float(lam_temporal),
                   fit_photometry=bool(fit_photometry),
-                  floor_dn=float(floor_dn) if floor_dn is not None else None,
+                  floor_dn=float(np.mean(eff_floor)) if eff_floor is not None else None,
                   target_cutoff_max_cyc_px=eff_target_cap, tv_weight=float(tv_weight),
                   n_frames=K, half=half, patch=patch, stride=stride, border=border, j_max=j_max,
                   n_outer=n_outer, cg_iter=cg_iter, mu=mu, shift_only_outer=shift_only_outer,
@@ -384,7 +406,7 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
             j_max=j_max, border=border, target_aperture_mm=target_aperture_mm, device=device,
             adr_vec=adr_vec, pressure_hpa=pressure_hpa, temp_c=temp_c,
             oversample=s_eff, object_mode=object_mode, sigma_map=sig_patch, valid_mask=val_patch,
-            fit_photometry=fit_photometry, floor_dn=floor_dn,
+            fit_photometry=fit_photometry, floor_dn=eff_floor,
             r0_mm=r0_mm, lam_static=lam_static, lam_temporal=lam_temporal,
             target_cutoff_max_cyc_px=eff_target_cap, fit_adr=fit_adr,
         )

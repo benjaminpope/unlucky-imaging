@@ -244,13 +244,28 @@ class PatchMFBD:
         self.sat_dilate = sat_dilate
 
         if floor_dn is not None:
-            f_dn = float(floor_dn)
             f_tol = float(floor_tol)
-            if not math.isfinite(f_dn) or not math.isfinite(f_tol) or f_tol < 0.0:
-                raise ValueError('floor_dn must be finite and floor_tol >= 0')
-            self.floor_dn: float | None = f_dn
+            if not math.isfinite(f_tol) or f_tol < 0.0:
+                raise ValueError('floor_tol must be finite and >= 0')
+            f_raw = (floor_dn.detach().cpu().numpy()
+                     if torch.is_tensor(floor_dn) else np.asarray(floor_dn, dtype=np.float64))
+            if not np.all(np.isfinite(f_raw)):
+                raise ValueError('floor_dn must contain finite values')
+            if f_raw.ndim == 0:
+                f_scalar = float(f_raw)
+                self._floor_np: np.ndarray | None = np.full((self.K,), f_scalar, dtype=np.float64)
+                self._floor_t: torch.Tensor | None = torch.full((self.K,), f_scalar, dtype=torch.float32, device=dev)
+                self.floor_dn: float | torch.Tensor | None = f_scalar
+            elif f_raw.ndim == 1 and f_raw.shape == (self.K,):
+                self._floor_np = f_raw.astype(np.float64, copy=True)
+                self._floor_t = torch.as_tensor(self._floor_np, dtype=torch.float32, device=dev)
+                self.floor_dn = self._floor_t
+            else:
+                raise ValueError(f'floor_dn must be a scalar or shape ({self.K},), got {f_raw.shape}')
             self.floor_tol = f_tol
         else:
+            self._floor_np = None
+            self._floor_t = None
             self.floor_dn = None
             self.floor_tol = float(floor_tol)
 
@@ -621,6 +636,13 @@ class PatchMFBD:
         w = self.W[None] if self.W.ndim == 3 else self.W[sl]
         return w if rdtype is None else w.to(rdtype)
 
+    def _slice_floor(self, sl, rdtype: torch.dtype, target_device: torch.device | None = None) -> torch.Tensor:
+        """Per-frame floor threshold `(k, 1, 1, 1)` preserving full float64 precision when requested."""
+        dev_out = self.device if target_device is None else target_device
+        if rdtype == torch.float64:
+            return torch.as_tensor(self._floor_np[sl], dtype=torch.float64, device=dev_out)[:, None, None, None]
+        return self._floor_t[sl].to(device=dev_out, dtype=rdtype)[:, None, None, None]
+
     def otf(self, modes, shifts, adr_vec=None):
         """Polychromatic + intra-band ADR OTFs including the shift phase ramp, (k, C, Nf, Nf) complex."""
         rdtype = torch.promote_types(modes.dtype, shifts.dtype)
@@ -685,9 +707,10 @@ class PatchMFBD:
         obs_s = (self.obs_mask[s].to(rdtype) if self.obs_mask is not None else (w_s > 0).to(rdtype))
         sig_s = (self.sigma[s].to(rdtype) if self.sigma is not None
                  else torch.rsqrt(torch.clamp(w_s, min=1e-30)))
-        is_cens = y_s <= (float(self.floor_dn) + float(self.floor_tol))
+        fl_s = self._slice_floor(s, rdtype, target_device=pred.device)
+        is_cens = y_s <= (fl_s + float(self.floor_tol))
         gauss_term = 0.5 * w_s * (pred - y_s) ** 2
-        z_tobit = (float(self.floor_dn) - pred) / sig_s
+        z_tobit = (fl_s - pred) / sig_s
         tobit_term = -obs_s * _log_ndtr(z_tobit)
         return torch.where(is_cens, tobit_term, gauss_term).sum()
 
@@ -703,9 +726,10 @@ class PatchMFBD:
         pred = al_s * m_nat + b_s
         sig_s = (self.sigma[sl] if self.sigma is not None
                  else torch.rsqrt(torch.clamp(self._weights_slice(sl), min=1e-30)))
-        z0 = (float(self.floor_dn) - pred) / sig_s
+        fl_s = self._slice_floor(sl, pred.dtype, target_device=pred.device)
+        z0 = (fl_s - pred) / sig_s
         y_cens = pred - sig_s * _inv_mills_ratio(z0)
-        is_cens = y_sl <= (float(self.floor_dn) + float(self.floor_tol))
+        is_cens = y_sl <= (fl_s + float(self.floor_tol))
         return torch.where(is_cens, y_cens, y_sl.expand_as(pred))
 
     # ------------------------------------------------- per-frame photometry (C5)
@@ -725,15 +749,17 @@ class PatchMFBD:
                 y_raw = _to_wls_f64(self.data[sl, None]).expand_as(m_sl)
                 sig_sl = (_to_wls_f64(self.sigma[sl]) if self.sigma is not None
                           else torch.rsqrt(torch.clamp(w_sl, min=1e-30)))
+                fl_sl = (self._slice_floor(sl, torch.float64, target_device=m_sl.device)
+                         if self.floor_dn is not None else None)
                 ak = new_alpha[sl]      # (k,)
                 bk = new_b[sl]          # (k, C)
 
                 for _ in range(n_em):
-                    if self.floor_dn is not None:
+                    if fl_sl is not None:
                         pred_k = ak[:, None, None, None] * m_sl + bk[:, :, None, None]
-                        z0 = (float(self.floor_dn) - pred_k) / sig_sl
+                        z0 = (fl_sl - pred_k) / sig_sl
                         y_eff = torch.where(
-                            y_raw <= (float(self.floor_dn) + float(self.floor_tol)),
+                            y_raw <= (fl_sl + float(self.floor_tol)),
                             pred_k - sig_sl * _inv_mills_ratio(z0),
                             y_raw,
                         )
@@ -953,23 +979,29 @@ class PatchMFBD:
                     acc += torch.fft.ifft2((torch.conj(h) * torch.fft.fft2(up)).sum(0)).real
                 out = acc + torch.fft.ifft2(reg * V).real
                 if w_tv_cur is not None:
-                    vy = w_tv_cur * (torch.roll(v, -1, dim=-2) - v)
-                    vx = w_tv_cur * (torch.roll(v, -1, dim=-1) - v)
-                    div_neg = (vy - torch.roll(vy, 1, dim=-2)) + (vx - torch.roll(vx, 1, dim=-1))
-                    out = out + div_neg
+                    vy = w_tv_cur * (torch.roll(v, -1, dims=-2) - v)
+                    vx = w_tv_cur * (torch.roll(v, -1, dims=-1) - v)
+                    div_pos = (torch.roll(vy, 1, dims=-2) - vy) + (torch.roll(vx, 1, dims=-1) - vx)
+                    out = out + div_pos
                 return out
 
             z = torch.clamp(self.obj.clone(), min=0.0)
             x = z.clone()
+            if use_tv:
+                gy0 = torch.roll(z, -1, dims=-2) - z
+                gx0 = torch.roll(z, -1, dims=-1) - z
+                w_tv0 = tv_eff / torch.clamp(torch.sqrt(gy0 * gy0 + gx0 * gx0 + 1e-24), min=delta_fine)
+            else:
+                w_tv0 = None
             # Exact stateless KKT dual initialization on the active zero-flux set {z == 0}
-            neg_grad0 = rhs_data - data_reg_op(z)
+            neg_grad0 = rhs_data - data_reg_op(z, w_tv0)
             u_dual = torch.where(z == 0.0, torch.clamp(neg_grad0 / rho_admm, max=0.0), torch.zeros_like(z))
             alpha_or = 1.6
 
             for _ in range(int(n_outer_admm)):
                 if use_tv:
-                    gy = torch.roll(z, -1, dim=-2) - z
-                    gx = torch.roll(z, -1, dim=-1) - z
+                    gy = torch.roll(z, -1, dims=-2) - z
+                    gx = torch.roll(z, -1, dims=-1) - z
                     gnorm = torch.sqrt(gy * gy + gx * gx + 1e-24)
                     w_tv = tv_eff / torch.clamp(gnorm, min=delta_fine)
                     tv_diag = w_tv.mean(dim=(-2, -1), keepdim=True) * lap_eig[None]
@@ -1104,9 +1136,10 @@ class PatchMFBD:
         obs_s = (self.obs_mask[sl].to(rdtype) if self.obs_mask is not None else (w_s > 0).to(rdtype))
         sig_s = (self.sigma[sl].to(rdtype) if self.sigma is not None
                  else torch.rsqrt(torch.clamp(w_s, min=1e-30)))
-        is_cens = y_s <= (float(self.floor_dn) + float(self.floor_tol))
+        fl_s = self._slice_floor(sl, rdtype, target_device=pred.device)
+        is_cens = y_s <= (fl_s + float(self.floor_tol))
         gauss_term = 0.5 * w_s * (pred - y_s) ** 2
-        tobit_term = -obs_s * _log_ndtr((float(self.floor_dn) - pred) / sig_s)
+        tobit_term = -obs_s * _log_ndtr((fl_s - pred) / sig_s)
         return torch.where(is_cens, tobit_term, gauss_term).sum(dim=(-3, -2, -1))
 
     def fit_wavefronts(self, n_steps=40, lr_modes=0.05, lr_shift=0.05, lam_modes=1e-2,
@@ -1268,7 +1301,8 @@ class PatchMFBD:
                 y_s = self.data[s, None]
                 w_s = self._weights_slice(s, m_nat.dtype)
                 obs_s = (self.obs_mask[s] if self.obs_mask is not None else (w_s > 0).to(m_nat.dtype))
-                uncens = (y_s > (float(self.floor_dn) + float(self.floor_tol))).to(m_nat.dtype) * obs_s
+                fl_s = self._slice_floor(s, m_nat.dtype, target_device=y_s.device)
+                uncens = (y_s > (fl_s + float(self.floor_tol))).to(m_nat.dtype) * obs_s
                 c_sum += float((uncens * w_s * (pred - y_s) ** 2).sum())
                 n_uncens += float(uncens.sum())
             return c_sum / max(n_uncens, 1.0)

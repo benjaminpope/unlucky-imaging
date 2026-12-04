@@ -1202,6 +1202,8 @@ def track_and_crop_cube(
         read_noise_e=nm.read_noise_e,
         quantization_step=nm.quantization_step,
     )
+    if floor_info.get('is_clipped') and float(floor_info.get('estimated_sigma_true', 0.0)) > 0.0:
+        sig_cube = np.maximum(sig_cube, np.float32(floor_info['estimated_sigma_true']))
     valid_mask = saturation_mask(cropped_cube, saturation_adu=nm.saturation_adu, sat_dilate=sat_dilate)
 
     base_origin = np.median(integer_offsets_yx, axis=0).astype(np.int64)
@@ -1502,12 +1504,6 @@ def run_huntsman(
     s_sz = max(1, p_sz // 2) if stride is None else min(int(stride), max(1, p_sz))
     b_sz = min(8, max(2, p_sz // 8)) if border is None else int(border)
 
-    eff_floor = floor_dn
-    if eff_floor is None:
-        fl_info = prep_out['prep']['huntsman']['floor_clipping']
-        if fl_info.get('is_clipped'):
-            eff_floor = float(fl_info['floor_value']) - float(prep_out['prep']['sky'][0])
-
     deconv_kw = dict(
         telescope=tel,
         wavelengths_nm=wavelengths_nm,
@@ -1538,7 +1534,7 @@ def run_huntsman(
         lam_static=lam_static,
         lam_temporal=lam_temporal,
         fit_photometry=fit_photometry,
-        floor_dn=eff_floor,
+        floor_dn=floor_dn,
         tv_weight=tv_weight,
         fit_adr=fit_adr,
         block_size=block_size,

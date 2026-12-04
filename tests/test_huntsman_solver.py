@@ -721,3 +721,122 @@ def test_mps_device_parity_for_tobit_wls_and_noll_twin_check():
         assert all(math.isfinite(x) for x in hist)
         assert math.isclose(float(dec_mps.alpha.mean().cpu()), 1.0, rel_tol=1e-5)
 
+
+def test_huber_tv_adjoint_positive_semidefinite_and_s_invariance():
+    """Verify <v, D^T W_tv D v> == <W_tv D v, D v> > 0 to < 1e-14 and 1/s Huber-TV s=2 vs s=4 invariance."""
+    rng = np.random.default_rng(137)
+    v = torch.tensor(rng.normal(0.4, 1.3, size=(2, 24, 30)), dtype=torch.float64)
+    w_tv = torch.tensor(rng.uniform(0.3, 2.7, size=(2, 24, 30)), dtype=torch.float64)
+
+    dy = torch.roll(v, -1, dims=-2) - v
+    dx = torch.roll(v, -1, dims=-1) - v
+    vy = w_tv * dy
+    vx = w_tv * dx
+    div_pos = (torch.roll(vy, 1, dims=-2) - vy) + (torch.roll(vx, 1, dims=-1) - vx)
+    div_wrong = (vy - torch.roll(vy, 1, dims=-2)) + (vx - torch.roll(vx, 1, dims=-1))
+
+    quad_grad = float((w_tv * (dy * dy + dx * dx)).sum())
+    quad_adj = float((v * div_pos).sum())
+    quad_wrong = float((v * div_wrong).sum())
+    assert quad_grad > 0.0
+    assert abs(quad_adj - quad_grad) / quad_grad < 1e-14
+    assert quad_wrong == pytest.approx(-quad_grad, rel=1e-14)  # confirms inverted sign is negative-definite!
+
+    # Verify solve_object_admm with tv_weight > 0 is Parseval s-invariant between s=2 and s=4 (C1)
+    K, N = 10, 24
+    tel = Telescope(71.43, 0.0, 1.40)  # c_eff ~ 0.78 cyc/px -> unaliased at both s=2 and s=4
+    wl = (630.0,)
+    masks = np.ones((1, N, N), np.float32)
+    yy4, xx4 = (np.mgrid[:4 * N, :4 * N] + 0.5) / 4.0 - N / 2.0
+    obj4 = (150.0 * np.exp(-0.5 * (np.hypot(yy4, xx4) / 1.2) ** 2)).astype(np.float32)[None]
+    sim4 = PatchMFBD(np.zeros((K, N, N), np.float32), masks, tel, wl, oversample=4, border=3, device='cpu')
+    modes = torch.tensor(rng.normal(0.0, 0.25, size=(K, len(sim4.js))), dtype=torch.float32)
+    shifts = torch.tensor(rng.normal(0.0, 0.3, size=(K, 2)), dtype=torch.float32)
+    with torch.no_grad():
+        data = sim4._bin_to_native(
+            torch.fft.ifft2(sim4.otf(modes, shifts) * torch.fft.fft2(torch.tensor(obj4))[None]).real
+        )[:, 0].numpy()
+
+    tv_w = 5e-2
+    dec2 = PatchMFBD(data, masks, tel, wl, oversample=2, border=3, object_mode='positive', device='cpu')
+    dec4 = PatchMFBD(data, masks, tel, wl, oversample=4, border=3, object_mode='positive', device='cpu')
+    dec2.modes, dec2.shifts = modes.clone(), shifts.clone()
+    dec4.modes, dec4.shifts = modes.clone(), shifts.clone()
+    dec2.solve_object_admm(n_outer_admm=20, cg_iter=12, mu=1e-4, tv_weight=tv_w)
+    dec4.solve_object_admm(n_outer_admm=20, cg_iter=12, mu=1e-4, tv_weight=tv_w)
+    pk2 = float(dec2.target_image().max())
+    pk4 = float(dec4.target_image().max())
+    assert abs(pk4 - pk2) / pk2 < 0.04
+
+    # Counterfactual: omitting 1/s scaling on tv_weight breaks s=2 vs s=4 invariance!
+    dec2_bad = PatchMFBD(data, masks, tel, wl, oversample=2, border=3, object_mode='positive', device='cpu')
+    dec4_bad = PatchMFBD(data, masks, tel, wl, oversample=4, border=3, object_mode='positive', device='cpu')
+    dec2_bad.modes, dec2_bad.shifts = modes.clone(), shifts.clone()
+    dec4_bad.modes, dec4_bad.shifts = modes.clone(), shifts.clone()
+    dec2_bad.solve_object_admm(n_outer_admm=20, cg_iter=12, mu=1e-4, tv_weight=tv_w * 2.0)
+    dec4_bad.solve_object_admm(n_outer_admm=20, cg_iter=12, mu=1e-4, tv_weight=tv_w * 4.0)
+    assert abs(float(dec4_bad.target_image().max()) - float(dec2_bad.target_image().max())) / pk2 > 0.08
+
+
+def test_per_frame_floor_dn_catches_100_percent_with_drifting_sky(tmp_path):
+    """Verify per-frame (K,) floor_dn catches 100% of floor-clipped pixels under drifting sky_k (C5)."""
+    from unlucky_imaging.huntsman import prepare_fits_run, run_huntsman
+
+    rng = np.random.default_rng(149)
+    K, H, W = 24, 64, 64
+    sigma_true = 2.4
+    floor_val = 0.0
+    # Sky mean drifts linearly across frames from -1.8 to +1.8 ADU before clamping at 0!
+    sky_drift = np.linspace(-1.8, 1.8, K)[:, None, None]
+    yy, xx = np.mgrid[0:H, 0:W]
+    star_psf = 95.0 * np.exp(-0.5 * ((yy - 32.0) ** 2 + (xx - 32.0) ** 2) / (1.9 ** 2))
+    latent = sky_drift + star_psf[None] + rng.normal(0.0, sigma_true, size=(K, H, W))
+    clipped_u8 = np.clip(np.rint(np.maximum(latent, floor_val)), 0, 255).astype(np.uint8)
+
+    fits_path = tmp_path / 'floor_clipped_drift.fits'
+    fits_path.write_bytes(
+        _make_u8_fits_bytes(
+            clipped_u8,
+            {'EGAIN': 59.62, 'OFFSET': 7, 'GAIN': 0, 'EXPTIME': 0.002, 'FILTER': 'r_2'},
+        )
+    )
+    workdir = tmp_path / 'work_floor'
+    prep_out = prepare_fits_run(fits_path, workdir, crop_size=28, mode='star')
+    fl_info = prep_out['prep']['huntsman']['floor_clipping']
+    assert fl_info['is_clipped'] is True
+    # Verify sigma_cube is bounded below by estimated_sigma_true (C5) rather than crushed offset=7 zero!
+    assert float(prep_out['sigma_cube'].min()) >= float(fl_info['estimated_sigma_true']) - 1e-5
+
+    cropped = prep_out['cropped_cube'].astype(np.float32)
+    sky_k = prep_out['sky_k'].astype(np.float32)
+    frames_sub = cropped - sky_k[:, None, None]
+    true_at_floor = cropped <= (fl_info['floor_value'] + 1e-5)
+    assert int(true_at_floor.sum()) > 2000
+
+    # Counterfactual: scalar floor_value - mean(sky_k) misses ~50% of floor pixels when sky_k < mean(sky_k)!
+    scalar_floor = float(fl_info['floor_value']) - float(np.mean(sky_k))
+    caught_scalar = frames_sub <= (scalar_floor + 1e-5)
+    assert float(caught_scalar[true_at_floor].mean()) < 0.65
+
+    # Per-frame (K,) floor_dn catches 100.0% of floor-clipped pixels across all K frames!
+    per_frame_floor = float(fl_info['floor_value']) - sky_k.astype(np.float64)
+    dec = PatchMFBD(
+        frames_sub, np.ones((1, 28, 28), np.float32), Telescope.huntsman_200mm(), (630.0,),
+        j_max=10, border=3, oversample=4, object_mode='positive',
+        sigma_map=prep_out['sigma_cube'], fit_photometry=True, floor_dn=per_frame_floor, device='cpu',
+    )
+    fl_t = dec._slice_floor(slice(0, K), torch.float32)[:, 0]
+    caught_vec = (dec.data <= (fl_t + dec.floor_tol)).numpy()
+    assert np.array_equal(caught_vec, true_at_floor)
+    dec.update_photometry()
+    assert math.isclose(float(dec.alpha.mean()), 1.0, rel_tol=1e-6)
+
+    # End-to-end run_huntsman succeeds with automatic per-frame floor_dn wiring
+    summary = run_huntsman(
+        fits_path, tmp_path / 'work_e2e_floor', Telescope.huntsman_200mm(),
+        crop_size=28, mode='star', j_max=10, n_outer=2, plots=False, device='cpu',
+    )
+    assert summary['floor_dn'] is not None
+    assert math.isfinite(summary['median_chi2'])
+
+
