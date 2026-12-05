@@ -51,11 +51,13 @@ def frc_curve(a, b):
 def frc_thresholds(n):
     """Return (noise_3sigma, half_bit) FRC threshold curves for rings of `n` Fourier pixels,
     accounting for the 2-D Hann window noise-equivalent bandwidth (ENBW = 1.5^2 = 2.25)
-    following van Heel & Schatz (2005)."""
+    following Section 2 of van Heel & Schatz (2005): a full 2-D FFT ring of `n` pixels (0 < f < 0.5)
+    contains n/2 conjugate pairs x 2 real components = n real degrees of freedom (`n_eff` after
+    windowing), so pure-noise standard deviation is 1 / sqrt(n_eff)."""
     enbw_2d = 2.25
     n_eff = np.maximum(np.asarray(n, dtype=float) / enbw_2d, 1.0)
-    noise_3sigma = np.minimum(1.0, 3.0 / np.sqrt(np.maximum(n_eff / 2.0, 0.5)))
     inv_sqrt_n = 1.0 / np.sqrt(n_eff)
+    noise_3sigma = np.minimum(1.0, 3.0 * inv_sqrt_n)
     half_bit = (0.2071 + 1.9102 * inv_sqrt_n) / (1.2071 + 0.9102 * inv_sqrt_n)
     return noise_3sigma, half_bit
 
@@ -194,8 +196,9 @@ def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 
         freq, fr, n = frc_curve(A[c, y0:y1, x0:x1], B[c, y0:y1, x0:x1])
         if half_bit is None:
             noise_3sigma, half_bit = frc_thresholds(n)
-        denom_full = 1.0 + fr
-        full = np.where(denom_full > 1e-12, 2.0 * fr / np.where(denom_full > 1e-12, denom_full, 1.0), -1.0)
+        # Spearman-Brown full-dataset SNR projection applies for fr >= 0; keep negative noise
+        # fluctuations unamplified inside [-1, 0) rather than diverging as fr -> -1.
+        full = np.where(fr >= 0.0, 2.0 * fr / np.maximum(1.0 + fr, 1e-12), np.maximum(fr, -1.0))
         curves[name] = (fr, full)
         f_half = crossing(freq, fr, threshold)
         f_full = crossing(freq, full, threshold)
@@ -223,11 +226,12 @@ def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 
                         + [f'{curves[nm][k][i]:.5f}' for nm in names for k in (0, 1)])
     (out_dir / 'frc.json').write_text(json.dumps(summary, indent=1))
     if plot:
-        _plot(out_dir / 'frc.png', freq, curves, cut, names, threshold, cut_max=cut_max, half_bit=half_bit)
+        _plot(out_dir / 'frc.png', freq, curves, cut, names, threshold, cut_max=cut_max,
+              half_bit=half_bit, noise_3sigma=noise_3sigma)
     return summary
 
 
-def _plot(path, freq, curves, cut, names, threshold, cut_max=None, half_bit=None):
+def _plot(path, freq, curves, cut, names, threshold, cut_max=None, half_bit=None, noise_3sigma=None):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -245,6 +249,8 @@ def _plot(path, freq, curves, cut, names, threshold, cut_max=None, half_bit=None
             has_broadband = True
     if half_bit is not None:
         ax.plot(freq, half_bit, color='0.45', lw=0.9, ls=':', label='half-bit threshold')
+    if noise_3sigma is not None:
+        ax.plot(freq, noise_3sigma, color='0.65', lw=0.8, ls='-.', label='3σ white noise')
     ax.axhline(threshold, color='0.5', lw=0.8)
     ax.text(0.005, threshold + 0.02, f'{threshold:.3f}', color='0.4', fontsize=8)
     ax.set_xlim(0, 0.5)

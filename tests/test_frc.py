@@ -41,9 +41,19 @@ def test_frc_thresholds_hann_enbw_and_array_crossing():
     # Monotonically decreasing as ring pixel count grows
     assert np.all(np.diff(half_bit) < 0.0)
 
-    # Spot-check exact van Heel & Schatz (2005) formula at n = 225 -> n_eff = 225 / 2.25 = 100
+    # Spot-check exact van Heel & Schatz (2005) Section 2 formula at n = 225 -> n_eff = 225 / 2.25 = 100
     assert half_bit[-1] == pytest.approx((0.2071 + 0.19102) / (1.2071 + 0.09102), rel=1e-12)
-    assert noise_3sig[-1] == pytest.approx(3.0 / math.sqrt(50.0), rel=1e-12)
+    assert noise_3sig[-1] == pytest.approx(0.3, rel=1e-12)
+
+    # Monte Carlo verification on 300 Hann-windowed 64x64 white-noise pairs:
+    # empirical 3*std(FRC) matches 3 / sqrt(n_eff) across interior/outer rings (r >= 8)
+    rng = np.random.default_rng(314)
+    mc = np.array([frc_curve(rng.normal(0.0, 1.0, (64, 64)), rng.normal(0.0, 1.0, (64, 64)))[1]
+                   for _ in range(300)])
+    _, _, n64 = frc_curve(np.zeros((64, 64)), np.zeros((64, 64)))
+    theo_3s, _ = frc_thresholds(n64)
+    emp_3s = 3.0 * np.std(mc, axis=0)
+    np.testing.assert_allclose(emp_3s[8:], theo_3s[8:], rtol=0.18)
 
     # Identical noiseless halves stay at FRC = 1.0 above half_bit (returning NaN, not false DC ring 1)
     yy, xx = np.indices((64, 64), dtype=np.float64) - 32.0
@@ -72,6 +82,9 @@ def test_compare_halves_pure_32x32_white_noise_no_shift_overfitting(tmp_path):
         rows = list(csv.DictReader(fh))
     assert len(rows) > 0
     assert 'half_bit' in rows[0] and 'noise_3sigma' in rows[0]
+    # Negative noise fluctuations in frc_full must stay bounded in [-1, 1]
+    full_vals = [float(r['mono_frc_full']) for r in rows]
+    assert all(-1.0 <= v <= 1.0 for v in full_vals)
     saved_json = json.loads((tmp_path / 'frc.json').read_text())
     assert saved_json['alignment_shift'] == [0.0, 0.0]
     assert 'f_half_bit' in saved_json['channels']['mono']

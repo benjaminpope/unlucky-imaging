@@ -173,8 +173,9 @@ def test_ciddor_refractivity_physics():
 # ---------------------------------------------------------------------------
 # 2. M = 1 Upstream Bit-Parity & Blue-Edge Cutoff Validation
 # ---------------------------------------------------------------------------
-def _upstream_reference_patch_mfbd(frames, masks, telescope, wavelengths_nm, modes, shifts):
-    """Exact copy of upstream M=1 PatchMFBD math for bit-for-bit parity verification."""
+def _single_wavelength_reference_patch_mfbd(frames, masks, telescope, wavelengths_nm, modes, shifts):
+    """Standalone single-wavelength (M = 1) forward propagation reference with corrected (cover > 0)
+    pupil rim phase support, verifying bit-for-bit parity of SpectralBand.monochromatic."""
     data = torch.as_tensor(np.asarray(frames, np.float32), dtype=torch.float32)
     K, N, _ = data.shape
     masks_t = torch.as_tensor(np.asarray(masks, np.float32), dtype=torch.float32)
@@ -240,7 +241,9 @@ def test_m1_bit_parity_with_upstream_patch_mfbd(camera, wl):
     dec.modes = modes.clone()
     dec.shifts = shifts.clone()
 
-    otf_ref, totf_ref, W_ref, n_obs_ref = _upstream_reference_patch_mfbd(frames, masks, TEL, wl, modes, shifts)
+    otf_ref, totf_ref, W_ref, n_obs_ref = _single_wavelength_reference_patch_mfbd(
+        frames, masks, TEL, wl, modes, shifts
+    )
     otf_new = dec.otf(modes, shifts)
 
     assert torch.allclose(otf_new, otf_ref, atol=1e-7, rtol=1e-7)
@@ -624,6 +627,18 @@ def test_estimate_bayer_adr_vector_and_mars_polar_cap_rejection():
     assert float(np.hypot(*(dip_shifts[2] - dip_shifts[0]))) > 1.0  # > 1 px colour-centroid span
     assert estimate_bayer_adr_vector(fill_dipole, bands, TEL.pixel_scale_arcsec) is None
 
+    # (e) Mars polar cap + dark maria WITH genuine atmospheric dispersion AND moderate-SNR sky noise:
+    # Limb silhouette saturates interior albedo features and recovers true kappa without sky flooding!
+    rng = np.random.default_rng(29)
+    mars_disp = np.stack([
+        shift_image(mars_no_adr[c], *((n_bars[c] - n_bars[1]) / px_rad * kappa_true))
+        + rng.normal(0.0, 2.5, (n, n))
+        for c in range(3)
+    ])
+    kappa_mars = estimate_bayer_adr_vector(mars_disp, bands, TEL.pixel_scale_arcsec)
+    assert kappa_mars is not None
+    np.testing.assert_allclose(kappa_mars, kappa_true, atol=0.04)
+
 
 def test_wide_bandpass_high_zenith_emits_dcr_warning(tmp_path):
     stk = np.zeros((4, 96, 96), dtype=np.float32)
@@ -633,14 +648,17 @@ def test_wide_bandpass_high_zenith_emits_dcr_warning(tmp_path):
         'camera': 'mono', 'pattern': None, 'sky': [0.0],
         'noise': {'gain': [0.5], 'read_variance': [1.0]},
     }))
-    logs_lum_hi, logs_lum_lo, logs_sloan = [], [], []
+    logs_lum_hi, logs_lum_off_hi, logs_lum_lo, logs_sloan = [], [], [], []
     deconvolve(tmp_path, TEL, bandpass='luminance', adr='geometry', zenith_deg=45.0,
                n_outer=0, cg_iter=2, plots=False, tag='_hi', log=logs_lum_hi.append, device='cpu')
+    deconvolve(tmp_path, TEL, bandpass='luminance', adr='off', zenith_deg=45.0,
+               n_outer=0, cg_iter=2, plots=False, tag='_offhi', log=logs_lum_off_hi.append, device='cpu')
     deconvolve(tmp_path, TEL, bandpass='luminance', adr='geometry', zenith_deg=20.0,
                n_outer=0, cg_iter=2, plots=False, tag='_lo', log=logs_lum_lo.append, device='cpu')
     deconvolve(tmp_path, TEL, bandpass='sloan_r', adr='geometry', zenith_deg=45.0,
                n_outer=0, cg_iter=2, plots=False, tag='_sr', log=logs_sloan.append, device='cpu')
     assert any('warning: wide passband' in line for line in logs_lum_hi)
+    assert any('warning: wide passband' in line for line in logs_lum_off_hi)
     assert not any('warning: wide passband' in line for line in logs_lum_lo)
     assert not any('warning: wide passband' in line for line in logs_sloan)
 

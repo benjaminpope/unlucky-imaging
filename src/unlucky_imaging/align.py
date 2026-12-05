@@ -42,9 +42,17 @@ def measure_shift(img, ref, mask, max_shift=16, n_iter=8):
     img = np.asarray(img, np.float64)
     ref = np.asarray(ref, np.float64)
     mask = np.asarray(mask, dtype=bool)
-    if not mask.any():
+    if not mask.any() or not (np.all(np.isfinite(img[mask])) and np.all(np.isfinite(ref[mask]))):
         return 0.0, 0.0
+    img_scale = max(float(np.max(np.abs(img[mask]))), 1e-300)
+    ref_scale = max(float(np.max(np.abs(ref[mask]))), 1e-300)
+    img_std = float(np.std(img[mask]))
+    ref_std = float(np.std(ref[mask]))
+    if img_std <= 1e-12 * img_scale or ref_std <= 1e-12 * ref_scale:
+        return 0.0, 0.0
+
     h, w = ref.shape
+    ref_z = (ref[mask] - float(np.mean(ref[mask]))) / ref_std
     # Integer start: cross-correlation peak within +-max_shift
     xc = np.fft.ifft2(np.fft.fft2(img - img[mask].mean()) * np.conj(np.fft.fft2(ref - ref[mask].mean()))).real
     yy = np.fft.fftfreq(h) * h
@@ -52,22 +60,26 @@ def measure_shift(img, ref, mask, max_shift=16, n_iter=8):
     xc[(np.abs(yy)[:, None] > max_shift) | (np.abs(xx)[None, :] > max_shift)] = -np.inf
     py, px = np.unravel_index(np.argmax(xc), xc.shape)
     d = np.array([yy[py], xx[px]])
-    ref_std = float(np.std(ref[mask]))
-    # Gauss-Newton on ref ~ a * img(x + d) + b
+    # Dimensionless mean-centred Gauss-Newton on (ref - mean_ref)/ref_std ~ a * (s - mean_s)/s_std + e . grad(s)/s_std
     for _ in range(n_iter):
         s = shift_image(img, -d[0], -d[1])
-        if float(np.std(s[mask])) <= 1e-12:
+        s_scale = max(float(np.max(np.abs(s[mask]))), 1e-300)
+        s_std = float(np.std(s[mask]))
+        if not np.isfinite(s_std) or s_std <= 1e-12 * s_scale:
             break
         gy, gx = _gradients(s)
-        A = np.stack([s[mask], np.ones(mask.sum()), gy[mask], gx[mask]], 1)
-        (a, b, cy, cx), *_ = np.linalg.lstsq(A, ref[mask], rcond=None)
-        if not np.isfinite(a) or abs(a) <= 1e-8 * max(ref_std, 1e-12):
+        s_z = (s[mask] - float(np.mean(s[mask]))) / s_std
+        gy_m = (gy[mask] - float(np.mean(gy[mask]))) / s_std
+        gx_m = (gx[mask] - float(np.mean(gx[mask]))) / s_std
+        A = np.stack([s_z, gy_m, gx_m], 1)
+        (a_hat, cy_hat, cx_hat), *_ = np.linalg.lstsq(A, ref_z, rcond=None)
+        if not np.isfinite(a_hat) or abs(a_hat) <= 1e-8:
             break
-        # s(x + e) ~ s + e . grad s, so the fitted gradient coefficients give e = (cy, cx) / a
-        step = np.array([cy, cx]) / a
+        # s(x + e) ~ s + e . grad s, so fitted normalized coefficients give e = (cy_hat, cx_hat) / a_hat
+        step = np.array([cy_hat, cx_hat]) / a_hat
         if not np.all(np.isfinite(step)):
             break
-        d += step
+        d = np.clip(d + step, -float(max_shift), float(max_shift))
         if np.abs(step).max() < 1e-3:
             break
     return float(d[0]), float(d[1])

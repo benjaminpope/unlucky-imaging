@@ -147,7 +147,34 @@ def test_bayesian_object_prior_unit_invariance_low_snr_and_k_scaling():
     rel_err = float(torch.linalg.norm(dec_10.obj / 10.0 - dec_1.obj) / torch.linalg.norm(dec_1.obj))
     assert rel_err < 1e-4
 
-    # (b) Low-SNR burst (K = 5, sigma = 10) damps high-frequency gain instead of blowing up noise
+    # (b) Uninterpolated _obj_power on low-SNR Bayer patches avoids 3x3 smoothing bias onto 1e-2 floor
+    masks_b = channel_masks('RGGB', (N, N))
+    bayer_faint = np.stack([
+        (8.0 * disc * masks_b[0] + 7.0 * disc * masks_b[1] + 6.0 * disc * masks_b[2])
+        + rng.normal(0.0, 5.0, (N, N))
+        for _ in range(16)
+    ]).astype(np.float32)
+    dec_bf = PatchMFBD(bayer_faint, masks_b, TEL, (650.0, 530.0, 460.0), gain=0.0, read_variance=25.0, device='cpu')
+    # True interior signal power is ~(8^2, 7^2, 6^2) * <disc^2> ~ (8.5, 6.5, 4.8) >> 1e-2 * (25/16) = 0.0156
+    assert torch.all(dec_bf._obj_power > 2.0)
+
+    # (c) 2x Barlow / pixel-oversampling invariance via pi * cutoff_c^2 passband-area Jacobian:
+    # Same 2" planet observed at 0.20"/px (N=32, border=4) vs 0.10"/px (N=64, border=8) under photon noise
+    tel_1x = Telescope(200.0, 0.0, 0.20)
+    tel_2x = Telescope(200.0, 0.0, 0.10)
+    y1, x1 = (np.indices((32, 32), dtype=np.float32) - 16.0) * 0.20
+    y2, x2 = (np.indices((64, 64), dtype=np.float32) - 32.0) * 0.10
+    lam1 = np.where(np.hypot(y1, x1) <= 2.0, 2500.0 * (0.20 ** 2), 50.0 * (0.20 ** 2))
+    lam2 = np.where(np.hypot(y2, x2) <= 2.0, 2500.0 * (0.10 ** 2), 50.0 * (0.10 ** 2))
+    o1 = rng.poisson(lam1[None], size=(40, 32, 32)).astype(np.float32)
+    o2 = rng.poisson(lam2[None], size=(40, 64, 64)).astype(np.float32)
+    d1x = PatchMFBD(o1, np.ones((1, 32, 32), np.float32), tel_1x, (550.0,), gain=1.0, read_variance=0.0, border=4, device='cpu')
+    d2x = PatchMFBD(o2, np.ones((1, 64, 64), np.float32), tel_2x, (550.0,), gain=1.0, read_variance=0.0, border=8, device='cpu')
+    ratio_1x = float((4.0 * d1x._cutoff_area[0] / d1x._obj_power[0]) / (d1x.W.sum() / (32 ** 2)))
+    ratio_2x = float((4.0 * d2x._cutoff_area[0] / d2x._obj_power[0]) / (d2x.W.sum() / (64 ** 2)))
+    assert ratio_2x == pytest.approx(ratio_1x, rel=0.05)
+
+    # (d) Low-SNR burst (K = 5, sigma = 10) damps high-frequency gain instead of blowing up noise
     low_clean = (15.0 * disc).astype(np.float32)
     low_frames = (low_clean[None] + rng.normal(0.0, 10.0, (5, N, N))).astype(np.float32)
     dec_low = PatchMFBD(low_frames, masks_m, TEL, (550.0,), gain=0.0, read_variance=100.0, device='cpu')
@@ -155,35 +182,38 @@ def test_bayesian_object_prior_unit_invariance_low_snr_and_k_scaling():
     S_low = (H_low.abs() ** 2).sum(0)
     wbar_low = dec_low.W.sum(dim=(-2, -1)) / (N ** 2)
     diag_low = wbar_low[:, None, None] * S_low
-    reg_low = (1e-3 * 1500.0 / dec_low._obj_power)[:, None, None] * (dec_low.rho ** 4.0)
+    reg_low = (4.0 * dec_low._cutoff_area / dec_low._obj_power)[:, None, None] * (dec_low.rho ** 4.0)
     hf_ring = (dec_low.rho[0] > 0.70) & (dec_low.rho[0] < 0.80)
     wiener_gain = float((diag_low[0][hf_ring] / (diag_low[0][hf_ring] + reg_low[0][hf_ring])).mean())
     assert wiener_gain < 0.20  # old wbar*K formula gave > 0.98 (22x noise amplification)
 
-    # (c) Asymptotic consistency: K -> inf drives reg / diag -> 0
+    # (e) Asymptotic consistency: K -> inf drives reg / diag -> 0
     ratios = []
     for k_cnt in (5, 50, 500):
         fk = (obj_true[None] + rng.normal(0.0, 3.0, (k_cnt, N, N))).astype(np.float32)
         dk = PatchMFBD(fk, masks_m, TEL, (550.0,), gain=0.0, read_variance=9.0, device='cpu')
         hk = dk.otf(dk.modes[:1], dk.shifts[:1])
         diag_k = (dk.W.sum(dim=(-2, -1)) / (N ** 2))[:, None, None] * (k_cnt * (hk.abs() ** 2)[0])
-        reg_k = (1e-3 * 1500.0 / dk._obj_power)[:, None, None] * (dk.rho ** 4.0)
+        reg_k = (4.0 * dk._cutoff_area / dk._obj_power)[:, None, None] * (dk.rho ** 4.0)
         mid = (dk.rho[0] > 0.45) & (dk.rho[0] < 0.55)
         ratios.append(float((reg_k[0][mid] / diag_k[0][mid]).mean()))
     assert ratios[0] > 5.0 * ratios[1] > 25.0 * ratios[2]
 
 
-def test_wavefront_mode_prior_kolmogorov_weights_and_patch_invariance():
+def test_wavefront_mode_prior_exact_noll_inverse_variance_and_mask_invariance():
+    # Analytical Noll (1976, Eq. 25) rational inverse-variance ratios sigma_4^2 / sigma_j^2:
+    # n=2 (j=4..6): 1, n=3 (j=7..10): 15/4, n=4 (j=11..15): 123/13, n=5 (j=16..21): 9635/494
+    exact_by_order = {2: 1.0, 3: 15.0 / 4.0, 4: 123.0 / 13.0, 5: 9635.0 / 494.0}
     from unlucky_imaging.optics import noll_to_nm
 
     for N in (32, 48, 64):
-        dec_m = PatchMFBD(np.ones((4, N, N), np.float32), np.ones((1, N, N), np.float32),
-                          TEL, (550.0,), j_max=15, device='cpu')
+        partial_mask = np.ones((1, N, N), np.float32)
+        partial_mask[:, :, :N // 2] = 0.0  # half the detector masked out
+        dec_m = PatchMFBD(np.ones((4, N, N), np.float32), partial_mask,
+                          TEL, (550.0,), j_max=21, device='cpu')
         dec_b = PatchMFBD(np.ones((4, N, N), np.float32), channel_masks('RGGB', (N, N)),
-                          TEL, (650.0, 530.0, 460.0), j_max=15, device='cpu')
-        assert dec_m._mode_prior_scale == pytest.approx(2304.0)
-        assert dec_b._mode_prior_scale == pytest.approx(2304.0)
-        expected_w = [((noll_to_nm(j)[0] + 1) / 3.0) ** (11.0 / 6.0) for j in dec_m.js]
-        np.testing.assert_allclose(dec_m._mode_l2_weights.numpy(), expected_w, rtol=1e-6)
-        assert dec_m._mode_l2_weights[:3].tolist() == pytest.approx([1.0, 1.0, 1.0])
-        assert float(dec_m._mode_l2_weights[-1]) > float(dec_m._mode_l2_weights[3]) > 1.0
+                          TEL, (650.0, 530.0, 460.0), j_max=21, device='cpu')
+        assert dec_m._mode_prior_scale == 2304.0
+        assert dec_b._mode_prior_scale == 2304.0
+        expected = [exact_by_order[noll_to_nm(j)[0]] for j in dec_m.js]
+        np.testing.assert_allclose(dec_m._mode_l2_weights.numpy(), expected, rtol=1e-6)

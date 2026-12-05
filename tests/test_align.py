@@ -47,12 +47,18 @@ def test_measure_shift_degenerate_zero_division_guard():
     rng = np.random.default_rng(9)
     ref = planet(64)[1]
     mask = ref > 0.1 * ref.max()
-    # Zero image, constant image, zero reference, and empty mask must never divide by zero or NaN
+    # Zero image, non-dyadic constant (12.1), dyadic constant, zero ref, and empty mask return (0.0, 0.0)
     for bad_img, bad_ref, m in (
         (np.zeros_like(ref), ref, mask),
-        (np.full_like(ref, 12.0), ref, mask),
+        (np.full_like(ref, 12.1), ref, mask),
+        (np.full_like(ref, -3.7), ref, mask),
         (rng.normal(0.0, 1.0, ref.shape), np.zeros_like(ref), np.ones_like(mask, dtype=bool)),
         (ref, ref, np.zeros_like(mask, dtype=bool)),
     ):
-        dy, dx = measure_shift(bad_img, bad_ref, m)
-        assert np.isfinite(dy) and np.isfinite(dx)
+        assert measure_shift(bad_img, bad_ref, m) == (0.0, 0.0)
+
+    # Scale-homogeneous guards preserve sub-pixel alignment across tiny (1e-15) and large (1e9) scales
+    shifted = shift_image(ref, 1.4, -0.85)
+    for scale_img, scale_ref in ((1e-15, 1e-15), (1e9, 1e9), (1e6, 1.0)):
+        dy, dx = measure_shift(scale_img * shifted, scale_ref * ref, mask)
+        assert abs(dy - 1.4) < 0.02 and abs(dx + 0.85) < 0.02
