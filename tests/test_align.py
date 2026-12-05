@@ -41,3 +41,18 @@ def test_measure_shift_handles_whole_pixel_offsets():
     mask = img > 0.1 * img.max()
     dy, dx = measure_shift(shift_image(img, -6.4, 4.9), img, mask)
     assert abs(dy + 6.4) < 0.01 and abs(dx - 4.9) < 0.01
+
+
+def test_measure_shift_degenerate_zero_division_guard():
+    rng = np.random.default_rng(9)
+    ref = planet(64)[1]
+    mask = ref > 0.1 * ref.max()
+    # Zero image, constant image, zero reference, and empty mask must never divide by zero or NaN
+    for bad_img, bad_ref, m in (
+        (np.zeros_like(ref), ref, mask),
+        (np.full_like(ref, 12.0), ref, mask),
+        (rng.normal(0.0, 1.0, ref.shape), np.zeros_like(ref), np.ones_like(mask, dtype=bool)),
+        (ref, ref, np.zeros_like(mask, dtype=bool)),
+    ):
+        dy, dx = measure_shift(bad_img, bad_ref, m)
+        assert np.isfinite(dy) and np.isfinite(dx)

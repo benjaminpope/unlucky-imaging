@@ -41,6 +41,9 @@ def measure_shift(img, ref, mask, max_shift=16, n_iter=8):
     pixels used in the least-squares refinement."""
     img = np.asarray(img, np.float64)
     ref = np.asarray(ref, np.float64)
+    mask = np.asarray(mask, dtype=bool)
+    if not mask.any():
+        return 0.0, 0.0
     h, w = ref.shape
     # Integer start: cross-correlation peak within +-max_shift
     xc = np.fft.ifft2(np.fft.fft2(img - img[mask].mean()) * np.conj(np.fft.fft2(ref - ref[mask].mean()))).real
@@ -49,14 +52,21 @@ def measure_shift(img, ref, mask, max_shift=16, n_iter=8):
     xc[(np.abs(yy)[:, None] > max_shift) | (np.abs(xx)[None, :] > max_shift)] = -np.inf
     py, px = np.unravel_index(np.argmax(xc), xc.shape)
     d = np.array([yy[py], xx[px]])
+    ref_std = float(np.std(ref[mask]))
     # Gauss-Newton on ref ~ a * img(x + d) + b
     for _ in range(n_iter):
         s = shift_image(img, -d[0], -d[1])
+        if float(np.std(s[mask])) <= 1e-12:
+            break
         gy, gx = _gradients(s)
         A = np.stack([s[mask], np.ones(mask.sum()), gy[mask], gx[mask]], 1)
         (a, b, cy, cx), *_ = np.linalg.lstsq(A, ref[mask], rcond=None)
+        if not np.isfinite(a) or abs(a) <= 1e-8 * max(ref_std, 1e-12):
+            break
         # s(x + e) ~ s + e . grad s, so the fitted gradient coefficients give e = (cy, cx) / a
         step = np.array([cy, cx]) / a
+        if not np.all(np.isfinite(step)):
+            break
         d += step
         if np.abs(step).max() < 1e-3:
             break
