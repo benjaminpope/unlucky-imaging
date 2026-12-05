@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 import pytest
-from scipy import integrate
+from scipy import integrate, special
 import torch
 
 from unlucky_imaging.align import align_channels, measure_shift, shift_image
@@ -25,7 +25,7 @@ from unlucky_imaging.bandpass import (
 from unlucky_imaging.cfa import bilinear_demosaic, channel_masks
 from unlucky_imaging.cli import main as cli_main
 from unlucky_imaging.deconvolve import deconvolve, estimate_bayer_adr_vector
-from unlucky_imaging.optics import Telescope, ideal_otf, polychromatic_ideal_otf, zernike
+from unlucky_imaging.optics import Telescope, ideal_otf, noll_to_nm, polychromatic_ideal_otf, zernike
 from unlucky_imaging.prep import prepare
 from unlucky_imaging.solver import PatchMFBD, estimate_shifts
 from unlucky_imaging.synthetic import make_video, write_ser
@@ -173,8 +173,9 @@ def test_ciddor_refractivity_physics():
 # ---------------------------------------------------------------------------
 # 2. M = 1 Upstream Bit-Parity & Blue-Edge Cutoff Validation
 # ---------------------------------------------------------------------------
-def _upstream_reference_patch_mfbd(frames, masks, telescope, wavelengths_nm, modes, shifts):
-    """Exact copy of upstream M=1 PatchMFBD math for bit-for-bit parity verification."""
+def _single_wavelength_reference_patch_mfbd(frames, masks, telescope, wavelengths_nm, modes, shifts):
+    """Standalone single-wavelength (M = 1) forward propagation reference with corrected (cover > 0)
+    pupil rim phase support, verifying bit-for-bit parity of SpectralBand.monochromatic."""
     data = torch.as_tensor(np.asarray(frames, np.float32), dtype=torch.float32)
     K, N, _ = data.shape
     masks_t = torch.as_tensor(np.asarray(masks, np.float32), dtype=torch.float32)
@@ -210,7 +211,7 @@ def _upstream_reference_patch_mfbd(frames, masks, telescope, wavelengths_nm, mod
         pupils.append(cover / 16.0)
         r = torch.sqrt(uy ** 2 + ux ** 2) / rc
         th = torch.atan2(uy, ux)
-        inside = (r <= 1.0).float()
+        inside = (cover > 0).float()
         bases.append(torch.stack([zernike(j, torch.clamp(r, max=1.0), th) * inside for j in js]))
     pupil = torch.stack(pupils)
     basis = torch.stack(bases)
@@ -240,7 +241,9 @@ def test_m1_bit_parity_with_upstream_patch_mfbd(camera, wl):
     dec.modes = modes.clone()
     dec.shifts = shifts.clone()
 
-    otf_ref, totf_ref, W_ref, n_obs_ref = _upstream_reference_patch_mfbd(frames, masks, TEL, wl, modes, shifts)
+    otf_ref, totf_ref, W_ref, n_obs_ref = _single_wavelength_reference_patch_mfbd(
+        frames, masks, TEL, wl, modes, shifts
+    )
     otf_new = dec.otf(modes, shifts)
 
     assert torch.allclose(otf_new, otf_ref, atol=1e-7, rtol=1e-7)
@@ -251,6 +254,66 @@ def test_m1_bit_parity_with_upstream_patch_mfbd(camera, wl):
     model_ref = torch.fft.ifft2(otf_ref * torch.fft.fft2(dec.obj)[None]).real
     chi2_ref = float((W_ref[None] * (model_ref - torch.tensor(frames)[:, None]) ** 2).sum()) / n_obs_ref
     assert dec.chi2() == pytest.approx(chi2_ref, rel=1e-6, abs=1e-7)
+
+
+def test_pupil_rim_phase_matches_soummer_mft_reference():
+    """Verify (cover > 0) rim phase matches a 256x256 Soummer et al. (2007) MFT reference (< 3% L2)
+    at N = 32, D / r0 = 5, whereas the old binary (r <= 1.0) phase mask exceeds 9% L2 error."""
+    N = 32
+    n_pup = 256
+    cutoff = 0.40  # rc = 6.4 px on N = 32
+    tel_mft = Telescope(200.0, 0.0, cutoff * (550e-9 / 0.2) / ARCSEC)
+    js = list(range(4, 16))
+
+    fac_noll = (
+        ((24.0 / 5.0) * special.gamma(6.0 / 5.0)) ** (5.0 / 6.0)
+        * (special.gamma(11.0 / 6.0) ** 2)
+        * special.gamma(14.0 / 3.0)
+        / (2.0 * (math.pi ** 2) * (special.gamma(17.0 / 6.0) ** 2))
+    )
+    var_d5 = np.array([
+        (5.0 ** (5.0 / 3.0)) * fac_noll * (noll_to_nm(j)[0] + 1)
+        * special.gamma(noll_to_nm(j)[0] - 5.0 / 6.0) / special.gamma(noll_to_nm(j)[0] + 23.0 / 6.0)
+        for j in js
+    ])
+    rng = np.random.default_rng(123)
+    draws = torch.tensor(rng.normal(0.0, np.sqrt(var_d5), size=(12, len(js))), dtype=torch.float64)
+    shifts0 = torch.zeros((12, 2), dtype=torch.float64)
+
+    dec = PatchMFBD(np.zeros((12, N, N), np.float32), np.ones((1, N, N), np.float32),
+                    tel_mft, (550.0,), device='cpu')
+    psfs_fixed = torch.fft.ifft2(dec.otf(draws, shifts0)[:, 0]).real
+
+    # Buggy binary (r <= 1.0) phase mask with identical 4x4 anti-aliased pupil amplitude
+    uy, ux, _, _, pup, _, _, _, _ = dec._build_optics_tensors(torch.float64, torch.device('cpu'))
+    rc = 0.5 * tel_mft.cutoff(550.0) * N
+    r_g = torch.hypot(uy, ux) / rc
+    th_g = torch.atan2(uy, ux)
+    bas_buggy = torch.stack([zernike(j, torch.clamp(r_g, max=1.0), th_g) * (r_g <= 1.0).to(torch.float64) for j in js])
+    psfs_buggy = torch.fft.ifft2(pup[0, 0][None] * torch.exp(1j * torch.einsum('kj,jxy->kxy', draws, bas_buggy))).abs() ** 2
+    psfs_buggy = psfs_buggy / psfs_buggy.sum(dim=(-2, -1), keepdim=True)
+
+    # 256x256 Soummer et al. (2007) Matrix Fourier Transform reference
+    xi = -1.0 + 2.0 * (torch.arange(n_pup, dtype=torch.float64) + 0.5) / n_pup
+    eta_y, eta_x = xi[:, None].expand(n_pup, n_pup), xi[None, :].expand(n_pup, n_pup)
+    r_p = torch.hypot(eta_y, eta_x)
+    th_p = torch.atan2(eta_y, eta_x)
+    pup_mft = (r_p <= 1.0).to(torch.float64)
+    bas_mft = torch.stack([zernike(j, torch.clamp(r_p, max=1.0), th_p) * pup_mft for j in js])
+    y_idx = torch.fft.fftfreq(N, dtype=torch.float64) * N
+    my = torch.exp(1j * math.pi * cutoff * y_idx[:, None] * xi[None, :])
+    mx = torch.exp(1j * math.pi * cutoff * xi[:, None] * y_idx[None, :])
+
+    errs_fixed, errs_buggy = [], []
+    for k in range(12):
+        field_mft = pup_mft * torch.exp(1j * torch.einsum('j,jxy->xy', draws[k], bas_mft))
+        psf_mft = (my @ field_mft @ mx).abs() ** 2
+        psf_mft = psf_mft / psf_mft.sum()
+        errs_fixed.append(float(torch.linalg.norm(psfs_fixed[k] - psf_mft) / torch.linalg.norm(psf_mft)))
+        errs_buggy.append(float(torch.linalg.norm(psfs_buggy[k] - psf_mft) / torch.linalg.norm(psf_mft)))
+
+    assert float(np.mean(errs_fixed)) < 0.03
+    assert float(np.mean(errs_buggy)) > 0.09
 
 
 def test_blue_edge_min_wavelength_cutoff_validation():
@@ -547,6 +610,57 @@ def test_estimate_bayer_adr_vector_and_mars_polar_cap_rejection():
     _, mars_shifts = align_channels(mars_no_adr, ref=1)
     assert float(np.hypot(*(mars_shifts[2] - mars_shifts[0]))) >= 0.5  # exceeds magnitude threshold
     assert estimate_bayer_adr_vector(mars_no_adr, bands, TEL.pixel_scale_arcsec) is None
+
+    # (d) Zero-ADR (z = 0) 3800 K + 8500 K colour-temperature dipole spoofing guard:
+    # Monotonic blackbody shift passes Ciddor collinearity (< 0.15) but fails soft-silhouette check!
+    yy64, xx64 = np.mgrid[0:64, 0:64].astype(np.float64)
+    globe = np.exp(-0.5 * (((yy64 - 33.0) ** 2 + (xx64 - 32.0) ** 2) / 5.0 ** 2))
+    cap_cool = 0.55 * np.exp(-0.5 * (((yy64 - 28.5) ** 2 + (xx64 - 32.0) ** 2) / 3.5 ** 2))
+    lam_grid = np.linspace(380.0, 720.0, 681)
+    r_tr, g_tr, b_tr = starvis_bayer_rgb(lam_grid, uvir_cut=True)
+    s_warm = blackbody_photon_sed(lam_grid, 3800.0)
+    s_cool = blackbody_photon_sed(lam_grid, 8500.0)
+    fw = [float(np.trapezoid(ch * s_warm, lam_grid)) for ch in (r_tr, g_tr, b_tr)]
+    fc = [float(np.trapezoid(ch * s_cool, lam_grid)) for ch in (r_tr, g_tr, b_tr)]
+    fill_dipole = np.stack([fw[c] * globe + fc[c] * cap_cool for c in range(3)])
+    _, dip_shifts = align_channels(fill_dipole, ref=1)
+    assert float(np.hypot(*(dip_shifts[2] - dip_shifts[0]))) > 1.0  # > 1 px colour-centroid span
+    assert estimate_bayer_adr_vector(fill_dipole, bands, TEL.pixel_scale_arcsec) is None
+
+    # (e) Mars polar cap + dark maria WITH genuine atmospheric dispersion AND moderate-SNR sky noise:
+    # Limb silhouette saturates interior albedo features and recovers true kappa without sky flooding!
+    rng = np.random.default_rng(29)
+    mars_disp = np.stack([
+        shift_image(mars_no_adr[c], *((n_bars[c] - n_bars[1]) / px_rad * kappa_true))
+        + rng.normal(0.0, 2.5, (n, n))
+        for c in range(3)
+    ])
+    kappa_mars = estimate_bayer_adr_vector(mars_disp, bands, TEL.pixel_scale_arcsec)
+    assert kappa_mars is not None
+    np.testing.assert_allclose(kappa_mars, kappa_true, atol=0.04)
+
+
+def test_wide_bandpass_high_zenith_emits_dcr_warning(tmp_path):
+    stk = np.zeros((4, 96, 96), dtype=np.float32)
+    stk[:, 32:64, 32:64] = 120.0
+    np.save(tmp_path / 'aligned_stack.npy', stk)
+    (tmp_path / 'prep.json').write_text(json.dumps({
+        'camera': 'mono', 'pattern': None, 'sky': [0.0],
+        'noise': {'gain': [0.5], 'read_variance': [1.0]},
+    }))
+    logs_lum_hi, logs_lum_off_hi, logs_lum_lo, logs_sloan = [], [], [], []
+    deconvolve(tmp_path, TEL, bandpass='luminance', adr='geometry', zenith_deg=45.0,
+               n_outer=0, cg_iter=2, plots=False, tag='_hi', log=logs_lum_hi.append, device='cpu')
+    deconvolve(tmp_path, TEL, bandpass='luminance', adr='off', zenith_deg=45.0,
+               n_outer=0, cg_iter=2, plots=False, tag='_offhi', log=logs_lum_off_hi.append, device='cpu')
+    deconvolve(tmp_path, TEL, bandpass='luminance', adr='geometry', zenith_deg=20.0,
+               n_outer=0, cg_iter=2, plots=False, tag='_lo', log=logs_lum_lo.append, device='cpu')
+    deconvolve(tmp_path, TEL, bandpass='sloan_r', adr='geometry', zenith_deg=45.0,
+               n_outer=0, cg_iter=2, plots=False, tag='_sr', log=logs_sloan.append, device='cpu')
+    assert any('warning: wide passband' in line for line in logs_lum_hi)
+    assert any('warning: wide passband' in line for line in logs_lum_off_hi)
+    assert not any('warning: wide passband' in line for line in logs_lum_lo)
+    assert not any('warning: wide passband' in line for line in logs_sloan)
 
 
 # ---------------------------------------------------------------------------

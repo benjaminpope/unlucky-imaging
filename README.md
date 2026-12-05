@@ -204,15 +204,17 @@ The fit alternates between two steps, 14 times by default (`--outer`):
 * **Object step.** With the PSFs fixed, finding the objects is a linear least-squares problem. It
   is solved with **preconditioned conjugate gradients**, an iterative method for large linear
   systems that never forms the full matrix: each iteration needs only a few FFT convolutions. A
-  weak **Tikhonov regularisation** (a penalty on the object's power that grows as
-  (frequency / cutoff)⁴) stops noise from being amplified at frequencies near and beyond the
-  telescope's diffraction limit, where the data carry no information. It barely affects lower
-  frequencies.
+  Parseval-scaled **Wiener / Tikhonov regularisation** — proportional to
+  $(\pi c_c^2 \mu / P_{\mathrm{obj}, c})\,(|f| / c_c)^4$, where $c_c = D / \lambda_c$ is the
+  diffraction cutoff in cycles/px and $P_{\mathrm{obj}, c}$ is the noise-debiased object power —
+  prevents high-frequency noise amplification near and beyond the diffraction limit while remaining
+  invariant to ADU gain, frame count $K$, channel wavelength, and Barlow magnification.
 * **Wavefront step.** With the objects fixed, every frame's Zernike coefficients and shift are
   improved by a few dozen steps of the **Adam** gradient optimiser. Gradients come from automatic
-  differentiation through the PSF computation in PyTorch. A small penalty on the coefficients
-  resolves the sign ambiguity of the even aberrations: a PSF with defocus +a looks almost like one
-  with −a.
+  differentiation through the PSF computation in PyTorch. An exact Noll (1976) Kolmogorov
+  inverse-variance quadratic penalty ($\sigma_4^2 / \sigma_j^2 \propto n^{11/3}$ asymptotically) on
+  the Zernike coefficients resolves the sign ambiguity of even aberrations and damps high radial
+  orders physically, independent of patch size.
 * The first 3 outer iterations fit only the shifts. Registration comes first; otherwise the blurry
   starting object lets the wavefronts absorb image motion and the fit stalls.
 * The object starts from the plain average of the frames (missing color pixels filled in), not
@@ -251,12 +253,15 @@ the result fades into the plain average over the patch overlap, so there are no 
 ### 6. Resolution check (`--frc`)
 
 Deconvolving the even- and odd-numbered frames separately gives two reconstructions with
-independent noise. Their **Fourier ring correlation** (FRC) measures, at each spatial frequency
-(scale), how well the two agree: near 1 for real detail, near 0 where noise dominates. The
-frequency where the FRC drops below 1/7 is a common, conventional estimate of the finest detail
-reliably restored. The full data set has twice the frames of each half, so its expected FRC,
-2·FRC/(1+FRC), is also reported. `frc.png` plots the curves against frequency, with each color's
-diffraction cutoff marked.
+independent noise. Both halves are cropped to an isotropic square `planet_box` around the joint
+mean, registered for any rigid 2-DoF global translation offset when the normalized cross-correlation
+peak exceeds $z \ge 6$ (`alignment_shift` in `frc.json`), and apodized with a 2-D Hann window.
+Their **Fourier ring correlation** (FRC) measures, at each spatial frequency, how well the two
+agree: near 1 for real detail, near 0 where noise dominates. Alongside the conventional $1/7$
+crossing (`f_half` and Spearman–Brown full-stack `f_full`), `frc.csv`, `frc.json` (`f_half_bit`),
+and `frc.png` report the Hann-window-corrected ($\mathrm{ENBW}_{2\mathrm{D}} = 2.25$) $3\sigma$
+white-noise envelope (`noise_3sigma`) and van Heel & Schatz (2005) `half_bit` information threshold
+curve, with each channel's diffraction cutoff marked.
 
 ---
 
@@ -268,7 +273,7 @@ diffraction cutoff marked.
 | **No demosaicing; Bayer masks in the model** | At typical planetary image scales, red and blue are sampled on every second row and column only, coarser than the optics resolve. Demosaicing then invents detail and leaves axis-aligned artifacts that deconvolution amplifies. The model compares each pixel only with its own color. |
 | **One wavefront shared by all colors** | The atmosphere's path-length error is (nearly) the same for all visible wavelengths. Sharing it gives the poorly sampled red and blue channels the green channel's wavefront information. |
 | **Broadband passband quadrature (`bayer_starvis` default for colour)** | Real astronomical and Bayer colour filters span $\Delta\lambda/\lambda \approx 16\text{--}53\%$. Stieltjes quadrature in $\sigma = 1/\lambda$ (`M = 5` per channel by default for Sony Starvis colour sensors, or `--bandpass sloan_r`, `zwo_g`, `luminance`, `ir685`, CSV) eliminates monochromatic Airy-ringing artefacts in the PSF wings while keeping object-step cost unchanged. Pass `--wavelengths` for single-wavelength ($M = 1$) mode. |
-| **Deterministic intra-band ADR (`--adr auto`)** | On Bayer captures, inter-channel $(R - G, B - G)$ offsets on the initial stack determine the exact post-ADC Ciddor (1996) dispersion vector on the sensor (gated by a 2-DoF collinearity check so intrinsic colour features never trigger false dispersion). On monochrome captures, `--zenith-angle` and `--dispersion-angle` supply the dispersion geometry. |
+| **Deterministic intra-band ADR (`--adr auto`)** | On Bayer captures, outer-limb $(R - G, B - G)$ offsets on sky-debiased disk-median silhouettes determine the post-ADC Ciddor (1996) dispersion vector on the sensor (saturating surface albedo features such as polar caps while rejecting multi-temperature colour dipoles via limb isophote invariance and Ciddor collinearity). On monochrome captures — or unresolved contrasting-temperature binaries at unknown elevation — pass `--adr geometry` with `--zenith-angle` and `--dispersion-angle` (or `--adr off`). |
 | **Zernike modes 4–15** (`--jmax 15`) | An amateur aperture spans only a few Fried lengths (the seeing coherence scale), so low-order aberrations dominate. More modes fit noise and slow the fit. |
 | **Explicit per-frame shifts instead of tip/tilt; zero mean** | A shift common to all frames can't be told apart from a shift of the planet. Pinning the mean keeps patches aligned to each other, which avoids seams and warps. |
 | **64 px patches, 32 px spacing, 8 px border** | Big enough to constrain the wavefront fit, small enough for seeing to be roughly uniform within. Overlap gives smooth blending. Smaller patches follow varying seeing better but give a noisier wavefront fit. |
@@ -328,11 +333,15 @@ partial result while it runs. For a first look, use `--frames 200`.
   fit can stall in a local minimum. The restored image is then still better than the average, but
   well short of what perfect knowledge of the wavefronts would give. Prefer frame counts and
   `--keep` values that exclude the worst frames.
-* **Atmospheric dispersion on uncalibrated monochrome captures.** On colour cameras, both inter-band
-  shifts and post-ADC intra-band dispersion smear are inferred automatically from the three Bayer
-  channels (`--adr auto`). On monochrome `.ser` captures without `--zenith-angle` and
-  `--dispersion-angle`, intra-band dispersion defaults to zero; an atmospheric dispersion corrector
-  (ADC) or explicit geometry flags remain recommended at low elevation.
+* **Atmospheric dispersion on uncalibrated monochrome captures and wide luminance filters.** On colour
+  cameras, both inter-band shifts and post-ADC intra-band dispersion smear are inferred
+  automatically from the three Bayer channels (`--adr auto`; for unresolved binary stars of strongly
+  contrasting temperatures at unknown zenith angle, prefer `--adr geometry` with `--zenith-angle` or
+  `--adr off`). On monochrome `.ser` captures without `--zenith-angle` and `--dispersion-angle`,
+  intra-band dispersion defaults to zero; an atmospheric dispersion corrector (ADC) or explicit
+  geometry flags remain recommended at low elevation. Wide passbands ($\Delta\lambda/\lambda > 30\%$,
+  such as `luminance`) log a warning at $z \ge 30^\circ$ because a single polychromatic PSF assumes
+  a spatially uniform SED across the target.
 * **Anisoplanatism within a patch.** One blur per frame is assumed for each 64 px patch. On real
   data the image motion differs between patch centres 32 px apart by roughly 0.5–1 px rms, so each
   patch's solution is a compromise. Smaller patches follow this better but constrain each

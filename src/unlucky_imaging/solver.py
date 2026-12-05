@@ -40,13 +40,15 @@ Algorithm
 Alternating minimisation:
 * Object step: for fixed PSFs the problem is linear least squares in the objects, solved by
   preconditioned conjugate gradients (CG, an iterative solver for large symmetric linear systems).
-  The preconditioner is the Fourier-diagonal approximation of the normal operator, and a
-  Tikhonov (ridge) penalty mu * (|f| / (D/lambda))^p damps only frequencies near and beyond the
-  diffraction cutoff, where the data carry no information.
+  The preconditioner is the Fourier-diagonal approximation of the normal operator, and a Parseval-
+  calibrated Wiener / Tikhonov penalty (pi * cutoff_c^2 * (mu / eps_cut) / P_obj,c) * (|f| / cutoff_c)^p
+  damps frequencies near and beyond the diffraction cutoff invariants to ADU gain, frame count K,
+  channel wavelength, and focal-plane oversampling.
 * Wavefront step: for fixed objects, the per-frame Zernike coefficients and shifts are updated
   with the Adam gradient optimiser (gradients by automatic differentiation through the PSF
-  computation), frames processed in chunks to bound memory. A small quadratic penalty on the
-  coefficients resolves the sign ambiguity of even Zernike modes.
+  computation), frames processed in chunks to bound memory. An exact Noll (1976) Kolmogorov
+  inverse-variance quadratic prior on the Zernike coefficients resolves the sign ambiguity of even
+  modes and damps high radial orders physically (~ n^(11/3)) independently of patch size.
 * The first few outer iterations fit shifts only: registration first, otherwise the blurry initial
   object lets the wavefronts absorb image motion and the joint problem stalls.
 * The object starts from the mean of the frames (missing color pixels filled), not from zero.
@@ -67,7 +69,18 @@ import numpy as np
 import torch
 
 from .bandpass import normalize_bands
-from .optics import ARCSEC, Telescope, ciddor_refractivity, polychromatic_ideal_otf, zernike
+from .optics import ARCSEC, Telescope, ciddor_refractivity, noll_to_nm, polychromatic_ideal_otf, zernike
+
+
+def _noll_inverse_variance_weight(j: int) -> float:
+    """Exact Noll (1976, J. Opt. Soc. Am. 66, 207, Eq. 25) Kolmogorov inverse-variance ratio
+    sigma_4^2 / sigma_j^2, normalized to 1.0 on radial order n = 2 (j = 4, 5, 6) and growing
+    asymptotically as ((n + 1) / 3)^(11/3) on higher radial orders."""
+    n, _ = noll_to_nm(j)
+    return math.exp(
+        math.log(3.0) + math.lgamma(7.0 / 6.0) - math.lgamma(35.0 / 6.0)
+        - math.log(n + 1.0) - math.lgamma(n - 5.0 / 6.0) + math.lgamma(n + 23.0 / 6.0)
+    )
 
 
 def select_device(device=None):
@@ -178,14 +191,21 @@ class PatchMFBD:
         self.cutoff_max = cut_max
 
         # Inverse-variance weights on observed interior pixels
+        self.border = int(border)
+        if self.border < 0 or 2 * self.border >= N:
+            raise ValueError(f'border must satisfy 0 <= 2 * border < N ({N}), got {border}')
         interior = torch.zeros(N, N, device=dev)
-        interior[border:N - border, border:N - border] = 1.0
+        sl_int = slice(self.border, N - self.border) if self.border > 0 else slice(None)
+        interior[sl_int, sl_int] = 1.0
         gain = torch.as_tensor(np.broadcast_to(np.asarray(gain, np.float32), (self.C,)).copy(), device=dev)
         rvar = torch.as_tensor(np.broadcast_to(np.asarray(read_variance, np.float32), (self.C,)).copy(), device=dev)
         mean = self.data.mean(0)
         var0 = gain[:, None, None] * torch.clamp(mean, min=0.0)[None] + rvar[:, None, None]
-        self.W = self.masks * interior / var0  # (C, N, N)
-        self.n_obs = float((self.masks * interior).sum()) * self.K
+        obs = self.masks * interior
+        self.W = obs / var0  # (C, N, N)
+        self.n_obs = float(obs.sum()) * self.K
+        self._obj_power = self._estimate_object_power(obs, mean, var0)
+        self._cutoff_area = torch.tensor([math.pi * (c ** 2) for c in cut], dtype=torch.float32, device=dev)
 
         # Frequency grids (cycles/px) in FFT order
         f = torch.fft.fftfreq(N, device=dev)
@@ -197,6 +217,15 @@ class PatchMFBD:
 
         # Pupil, Zernike basis, quadrature weights, phase scaling and intra-band Ciddor ADR offsets
         self.js = list(range(4, j_max + 1))
+        # Exact Noll (1976) inverse-variance weights sigma_4^2 / sigma_j^2; _mode_prior_scale = 2304
+        # (= 48^2 standard interior pixels) sets sigma_4^-2 = 2304 * lam_modes (D/r_0 ~ 1.46 at
+        # default lam_modes = 1e-2), independent of patch size N and detector CFA masks.
+        self._mode_l2_weights = torch.tensor(
+            [_noll_inverse_variance_weight(j) for j in self.js],
+            dtype=torch.float32,
+            device=dev,
+        )
+        self._mode_prior_scale = 2304.0
         lam_ref = float(np.median(self.wavelengths)) if reference_wavelength_nm is None else float(reference_wavelength_nm)
         self.reference_wavelength_nm = lam_ref
 
@@ -249,7 +278,7 @@ class PatchMFBD:
                     pupils_q.append(cover / 16.0)
                     r = torch.sqrt(uy ** 2 + ux ** 2) / rc
                     th = torch.atan2(uy, ux)
-                    inside = (r <= 1.0).to(rdtype)
+                    inside = (cover > 0).to(rdtype)
                     bases_q.append(torch.stack([zernike(j, torch.clamp(r, max=1.0), th) * inside for j in self.js]))
                 else:
                     pupils_q.append(torch.zeros(N, N, dtype=rdtype, device=dev))
@@ -277,11 +306,22 @@ class PatchMFBD:
         k = torch.tensor([1.0, 2.0, 1.0], device=self.device)
         k = (k[:, None] * k[None, :])[None, None]
 
-        def smooth(img):  # periodic padding, consistent with the FFT model; keeps the Bayer parity
-            return torch.nn.functional.conv2d(torch.nn.functional.pad(img[:, None], (1, 1, 1, 1), mode='circular'),
+        def smooth(img):  # 1-px reflect padding preserves 2x2 Bayer parity without wrapping limbs across edges
+            return torch.nn.functional.conv2d(torch.nn.functional.pad(img[:, None], (1, 1, 1, 1), mode='reflect'),
                                               k)[:, 0]
         filled = smooth(self.masks * mean[None]) / torch.clamp(smooth(self.masks), min=1e-6)
         return self.masks * mean[None] + (1 - self.masks) * filled
+
+    def _estimate_object_power(self, obs: torch.Tensor, mean: torch.Tensor, var0: torch.Tensor) -> torch.Tensor:
+        """Empirical per-channel signal power <o_c^2> (shape (C,)) on uninterpolated observed
+        interior pixels (`obs = masks * interior`), subtracting the arithmetic mean stack noise
+        variance `var0 / K` so Bayer 3x3 gap-fill smoothing and heteroskedastic limb-to-sky variance
+        never bias the Wiener prior."""
+        n_c = torch.clamp(obs.sum(dim=(-2, -1)), min=1.0)
+        raw_ms = (obs * (mean[None] ** 2)).sum(dim=(-2, -1)) / n_c
+        noise_var_stack = (obs * var0).sum(dim=(-2, -1)) / (self.K * n_c)
+        floor = torch.clamp(1e-2 * noise_var_stack, min=1e-30)
+        return torch.maximum(raw_ms - noise_var_stack, floor)
 
     # ------------------------------------------------------------------ forward model
     def otf(self, modes, shifts):
@@ -330,7 +370,13 @@ class PatchMFBD:
             S = sum((h.abs() ** 2).sum(0) for h in H)            # (C, N, N)
             wbar = self.W.sum(dim=(-2, -1)) / self.N ** 2         # mean weight per channel
             diag = wbar[:, None, None] * S
-            reg = mu * (wbar * self.K)[:, None, None] * self.rho ** p
+            # By Parseval's theorem, spreading spatial power P_obj,c over the 2-D diffraction disk
+            # |f| <= c_c (area pi * c_c^2 cycles^2/px^2) gives mean passband PSD S_bar = P_obj,c / (pi * c_c^2).
+            # Calibrating default mu = 1e-3 to cutoff PSD = 0.25 * S_bar (eps_cut = 2.5e-4) yields
+            # reg_c = (pi * c_c^2 * (mu / eps_cut) / P_obj,c) * rho_c^p, invariant to ADU gain, K,
+            # channel wavelength, and pixel oversampling (Barlow magnification).
+            eps_cut = 2.5e-4
+            reg = ((mu / eps_cut) * self._cutoff_area / self._obj_power)[:, None, None] * (self.rho ** p)
             pinv = 1.0 / (diag + reg + 1e-12 * float(diag.max()))
 
             def normal(o):
@@ -379,6 +425,7 @@ class PatchMFBD:
             groups.append({'params': [modes], 'lr': lr_modes})
         opt = torch.optim.Adam(groups)
         O = torch.fft.fft2(self.obj)
+        mode_w = self._mode_l2_weights.to(dtype=modes.dtype, device=modes.device)[None, :]
         total = 0.0
         for _ in range(n_steps):
             opt.zero_grad()
@@ -386,7 +433,7 @@ class PatchMFBD:
             for s in self._chunks():
                 # Normalised by the number of data points so the learning rates do not depend on K or N
                 loss = (self._residual_loss(s, modes[s], shifts[s], O)
-                        + 0.5 * lam_modes * (modes[s] ** 2).sum() * self.n_obs / self.K) / self.n_obs
+                        + 0.5 * lam_modes * self._mode_prior_scale * (mode_w * (modes[s] ** 2)).sum()) / self.n_obs
                 loss.backward()
                 total += float(loss.detach())
             opt.step()

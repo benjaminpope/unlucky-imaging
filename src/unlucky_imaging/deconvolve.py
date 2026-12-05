@@ -44,7 +44,7 @@ import tifffile
 import torch
 
 from . import __version__
-from .align import align_channels
+from .align import align_channels, planet_mask
 from .bandpass import ARCSEC, ciddor_refractivity, resolve_bandpass, validate_zenith_deg
 from .cfa import bilinear_demosaic, channel_masks
 from .optics import Telescope
@@ -86,21 +86,61 @@ def _per_channel(value, n, name):
 def estimate_bayer_adr_vector(fill, bands, pixel_scale_arcsec: float,
                               pressure_hpa: float = 1006.0, temp_c: float = 20.0,
                               min_shift_px: float = 0.5,
-                              max_rel_residual: float = 0.25) -> tuple[float, float] | None:
+                              max_rel_residual: float = 0.15) -> tuple[float, float] | None:
     """Estimate the post-ADC atmospheric dispersion vector kappa = tan(z)*(cos psi, sin psi) from
-    inter-channel (R - G, B - G) shifts of a 3-channel Bayer stack via 2-DoF Ciddor regression.
+    outer-limb (R - G, B - G) shifts of a 3-channel Bayer stack via 2-DoF Ciddor regression.
 
-    Returns (kappa_y, kappa_x) when |dx_{B-R}| >= min_shift_px and the Ciddor collinearity
-    relative residual is < max_rel_residual, else None (rejecting intrinsic colour gradients).
+    Measures shifts inside a common luminance `planet_mask` on sky-debiased soft limb silhouettes
+    normalized to each channel's disk median (`0.15 * median_core` and `0.45 * median_core`).
+    Saturating the interior eliminates bias from planetary surface albedo features (e.g. Mars polar
+    caps or dark maria), subtracting the outer-sky `median + 3 * MAD` floor prevents sky-noise mask
+    flooding at moderate SNR, and requiring outer-vs-inner limb isophote consistency (< 20% shift
+    shear) plus Ciddor collinearity (< max_rel_residual) rejects blended multi-temperature colour
+    dipoles. (Unresolved point-like binaries of contrasting temperatures at unknown zenith angle
+    should use `adr='geometry'` with explicit `zenith_deg` or `adr='off'`.)
     """
     fill_arr = np.asarray(fill, dtype=np.float64)
     if fill_arr.shape[0] != 3 or len(bands) != 3:
         raise ValueError('estimate_bayer_adr_vector requires 3 channels (R, G, B)')
-    _, shifts = align_channels(fill_arr, ref=1)
-    dx_rg = np.asarray(shifts[0], dtype=np.float64)
-    dx_bg = np.asarray(shifts[2], dtype=np.float64)
+    lum = fill_arr.mean(0)
+    p999_lum = float(np.percentile(lum, 99.9))
+    if not np.isfinite(p999_lum) or p999_lum <= 0.0:
+        return None
+    core = lum > 0.1 * p999_lum
+    mask = planet_mask(lum)
+    if not core.any() or not mask.any():
+        return None
+
+    bg_pix = fill_arr[:, ~mask]
+    clean = np.empty_like(fill_arr)
+    disk_scale = np.empty(3, dtype=np.float64)
+    for c in range(3):
+        if bg_pix.shape[1] > 16:
+            med = float(np.median(bg_pix[c]))
+            mad = 1.4826 * float(np.median(np.abs(bg_pix[c] - med)))
+            floor_c = med + 3.0 * mad
+        else:
+            floor_c = 0.0
+        clean[c] = np.maximum(fill_arr[c] - floor_c, 0.0)
+        ref_lvl = float(np.median(clean[c][core]))
+        if ref_lvl <= 1e-6:
+            ref_lvl = float(np.percentile(clean[c][mask], 99.9))
+        disk_scale[c] = max(ref_lvl, 1e-6)
+
+    sil_outer = np.stack([np.tanh(clean[c] / (0.15 * disk_scale[c])) for c in range(3)])
+    sil_inner = np.stack([np.tanh(clean[c] / (0.45 * disk_scale[c])) for c in range(3)])
+    _, sh_outer = align_channels(sil_outer, ref=1, mask=mask)
+    _, sh_inner = align_channels(sil_inner, ref=1, mask=mask)
+
+    dx_rg = np.asarray(sh_outer[0], dtype=np.float64)
+    dx_bg = np.asarray(sh_outer[2], dtype=np.float64)
     span_br = float(np.hypot(*(dx_bg - dx_rg)))
     if not np.isfinite(span_br) or span_br < min_shift_px:
+        return None
+
+    br_inner = np.asarray(sh_inner[2] - sh_inner[0], dtype=np.float64)
+    limb_shear = float(np.hypot(*((dx_bg - dx_rg) - br_inner))) / max(span_br, float(np.hypot(*br_inner)))
+    if not np.isfinite(limb_shear) or limb_shear >= 0.20:
         return None
 
     n_bars = [
@@ -236,6 +276,15 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
         + (' (undersampled: cutoff > 0.5)' if max(cut_max) > 0.5 else ''))
     if adr_vec is not None:
         log(f'intra-band ADR active: kappa = ({adr_vec[0]:+.3f}, {adr_vec[1]:+.3f})')
+    wide_bands = [
+        b.name for b in bands
+        if (b.max_wavelength_nm - b.min_wavelength_nm) / b.effective_wavelength_nm > 0.30
+    ]
+    z_warn = max(z_deg, z_eff)
+    if wide_bands and z_warn >= 30.0:
+        log(f'warning: wide passband ({", ".join(wide_bands)}) at z = {z_warn:.1f} deg >= 30 deg '
+            'assumes a spatially uniform SED; multi-colour targets may suffer residual differential '
+            'colour refraction')
 
     ys = patch_origins(H, patch, stride, bayer)
     xs = patch_origins(W, patch, stride, bayer)
@@ -338,7 +387,8 @@ def _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, ela
         target, shifts = align_channels(target, ref=1)
         obj, _ = align_channels(obj, shifts=shifts)
     model0 = np.where(w_act > 1e-6, acc['m'] / norm, np.nan)  # NaN where no patch was deconvolved
-    hist = np.asarray(diag['chi2_history'], np.float32).reshape(len(diag['chi2_history']), -1)
+    hist = (np.asarray(diag['chi2_history'], np.float32).reshape(len(diag['chi2_history']), -1)
+            if diag['chi2_history'] else np.zeros((0, params['n_outer'] + 1), np.float32))
     m_max = max(len(b['wavelengths_nm']) for b in params['bands'])
     band_lams = np.zeros((len(params['bands']), m_max), dtype=np.float64)
     band_wts = np.zeros((len(params['bands']), m_max), dtype=np.float64)
