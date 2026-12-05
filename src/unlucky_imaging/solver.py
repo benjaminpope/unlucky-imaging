@@ -171,7 +171,8 @@ class PatchMFBD:
                  oversample: int | str = 1, object_mode: str = 'unconstrained',
                  sigma_map=None, valid_mask=None, sat_dilate: int = 0,
                  fit_photometry: bool = False, floor_dn: float | None = None, floor_tol: float = 1e-5,
-                 r0_mm: float | None = None, lam_static: float = 0.4, lam_temporal: float = 0.0,
+                 r0_mm: float | None = None, r0_wavelength_nm: float = 500.0,
+                 lam_static: float = 0.4, lam_temporal: float = 0.0,
                  target_cutoff_max_cyc_px: float | None = None, fit_adr: bool = False):
         self.device = select_device(device)
         dev = self.device
@@ -371,6 +372,11 @@ class PatchMFBD:
         # Pupil, Zernike basis, quadrature weights, phase scaling and intra-band Ciddor ADR offsets
         self.js = list(range(4, int(j_max) + 1))
         self.radial_orders = np.array([noll_to_nm(j)[0] for j in self.js], dtype=int)
+        self._mode_l2_weights = torch.tensor(
+            [((noll_to_nm(j)[0] + 1) / 3.0) ** (11.0 / 6.0) for j in self.js],
+            dtype=torch.float32,
+            device=dev,
+        )
         lam_ref = float(np.median(self.wavelengths)) if reference_wavelength_nm is None else float(reference_wavelength_nm)
         self.reference_wavelength_nm = lam_ref
 
@@ -396,12 +402,18 @@ class PatchMFBD:
         # Optional Cholesky-whitened Noll (1976) + static/dynamic wavefront model (M2)
         self.lam_static = float(lam_static)
         self.lam_temporal = float(lam_temporal)
+        r0_wl = float(r0_wavelength_nm)
+        if not math.isfinite(r0_wl) or r0_wl <= 0.0:
+            raise ValueError(f'r0_wavelength_nm must be finite and > 0, got {r0_wavelength_nm!r}')
+        self.r0_wavelength_nm = r0_wl
         if r0_mm is not None:
             r0_val = float(r0_mm)
             if not math.isfinite(r0_val) or r0_val <= 0.0:
                 raise ValueError(f'r0_mm must be finite and > 0, got {r0_mm!r}')
+            r0_ref_mm = r0_val * ((self.reference_wavelength_nm / r0_wl) ** 1.2)
             self.r0_mm: float | None = r0_val
-            self.d_over_r0: float | None = telescope.aperture_mm / r0_val
+            self.r0_ref_mm: float | None = r0_ref_mm
+            self.d_over_r0: float | None = telescope.aperture_mm / r0_ref_mm
             if self.js:
                 self._L_noll_np = noll_cholesky(self.js, d_over_r0=self.d_over_r0, dtype=np.float64)
                 L_inv_np = np.linalg.solve(self._L_noll_np, np.eye(len(self.js), dtype=np.float64))
@@ -414,6 +426,7 @@ class PatchMFBD:
             self.z_dynamic = torch.zeros(self.K, len(self.js), device=dev)
         else:
             self.r0_mm = None
+            self.r0_ref_mm = None
             self.d_over_r0 = None
             self._L_noll_np = None
             self.L_noll = None
@@ -432,6 +445,7 @@ class PatchMFBD:
         self._point_template: torch.Tensor | None = None
         self.point_yx: tuple[float, float] | None = None
         self.obj = self.initial_object()
+        self._obj_power = self._estimate_object_power()
 
     def _build_optics_tensors(self, rdtype: torch.dtype, dev: torch.device):
         key = (rdtype, dev)
@@ -461,7 +475,7 @@ class PatchMFBD:
                     pupils_q.append(cover / 16.0)
                     r = torch.sqrt(uy ** 2 + ux ** 2) / rc
                     th = torch.atan2(uy, ux)
-                    inside = (r <= 1.0).to(rdtype)
+                    inside = (cover > 0).to(rdtype)
                     bases_q.append(torch.stack([zernike(j, torch.clamp(r, max=1.0), th) * inside for j in self.js]))
                 else:
                     pupils_q.append(torch.zeros(Nf, Nf, dtype=rdtype, device=dev))
@@ -511,7 +525,7 @@ class PatchMFBD:
 
             def smooth(img):
                 return torch.nn.functional.conv2d(
-                    torch.nn.functional.pad(img[:, None], (1, 1, 1, 1), mode='circular'), k
+                    torch.nn.functional.pad(img[:, None], (1, 1, 1, 1), mode='reflect'), k
                 )[:, 0]
 
             valid_pix = (den > 0.0).to(torch.float32)
@@ -522,8 +536,8 @@ class PatchMFBD:
         k = torch.tensor([1.0, 2.0, 1.0], device=self.device)
         k = (k[:, None] * k[None, :])[None, None]
 
-        def smooth(img):  # periodic padding, consistent with the FFT model; keeps the Bayer parity
-            return torch.nn.functional.conv2d(torch.nn.functional.pad(img[:, None], (1, 1, 1, 1), mode='circular'),
+        def smooth(img):  # 1-px reflect padding preserves 2x2 Bayer parity without wrapping opposite edges
+            return torch.nn.functional.conv2d(torch.nn.functional.pad(img[:, None], (1, 1, 1, 1), mode='reflect'),
                                               k)[:, 0]
         filled = smooth(self.masks * mean[None]) / torch.clamp(smooth(self.masks), min=1e-6)
         return self.masks * mean[None] + (1 - self.masks) * filled
@@ -794,6 +808,15 @@ class PatchMFBD:
                     new_alpha = new_alpha / gamma
                     self.obj = self.obj * gamma
 
+            if fit_sky and self.floor_dn is None:
+                b_mean = new_b.mean(dim=0, keepdim=True)
+                new_b = new_b - b_mean
+                if self.object_mode != 'point':
+                    b_transfer = b_mean[0, :, None, None].to(dtype=self.obj.dtype, device=self.device)
+                    self.obj = self.obj + b_transfer
+                    if self.object_mode == 'positive':
+                        self.obj = torch.clamp(self.obj, min=0.0)
+
             self.alpha = new_alpha.to(torch.float32).to(self.device)
             self.b = (new_b[:, 0].to(torch.float32).to(self.device)
                       if self.C == 1 else new_b.to(torch.float32).to(self.device))
@@ -840,6 +863,20 @@ class PatchMFBD:
             return self.W.sum(dim=(-2, -1)) / (self.N ** 2)
         return self.W.mean(dim=(0, -2, -1))
 
+    def _estimate_object_power(self) -> torch.Tensor:
+        """Empirical per-channel mean-square object signal power on the patch interior [DN^2]."""
+        if self.object_mode == 'point':
+            return torch.ones(self.C, dtype=torch.float32, device=self.device)
+        with torch.no_grad():
+            wbar = self._mean_weight_per_channel()
+            sl = slice(self.border, self.N - self.border) if self.border > 0 else slice(None)
+            init_in = self._native_gap_filled_mean()[:, sl, sl]
+            f_int = ((self.N - 2 * self.border) / self.N) ** 2 if self.border > 0 else 1.0
+            m_cfa = self.masks[:, sl, sl].mean(dim=(-2, -1))
+            w_pix = wbar / torch.clamp(f_int * m_cfa, min=1e-6)
+            noise_var_stack = 1.0 / torch.clamp(self.K * w_pix, min=1e-12)
+            return torch.clamp((init_in ** 2).mean(dim=(-2, -1)) - noise_var_stack, min=1e-2 * noise_var_stack)
+
     def solve_object(self, n_iter=25, mu=1e-3, p=4.0, tol=1e-6):
         """Update `self.obj` for the current wavefronts and shifts according to `self.object_mode`."""
         if self.object_mode == 'positive':
@@ -849,13 +886,13 @@ class PatchMFBD:
 
         with torch.no_grad():
             if self._is_vanilla_s1():
-                # Exact bit-identical PR 1 path for oversample=1 unconstrained solves
+                # Fast path for oversample=1 unconstrained solves with Bayesian object prior
                 H = [self.otf(self.modes[s], self.shifts[s]) for s in self._chunks()]
                 S = sum((h.abs() ** 2).sum(0) for h in H)
                 wbar = self.W.sum(dim=(-2, -1)) / self.N ** 2
                 diag = wbar[:, None, None] * S
-                reg = mu * (wbar * self.K)[:, None, None] * self.rho ** p
-                pinv = 1.0 / (diag + reg + 1e-12 * float(diag.max()))
+                reg = (mu * 1500.0 / self._obj_power)[:, None, None] * (self.rho ** p)
+                pinv = 1.0 / (diag + reg + 1e-12 * max(float(diag.max()), 1e-30))
 
                 def normal(o):
                     O = torch.fft.fft2(o)
@@ -878,8 +915,8 @@ class PatchMFBD:
                 wbar = self._mean_weight_per_channel()
                 inv_s2 = 1.0 / (self.oversample * self.oversample)
                 diag = (wbar * inv_s2)[:, None, None] * S * self.mbox_sq[None]
-                reg = (mu * wbar * self.K * inv_s2)[:, None, None] * (self.rho ** p)
-                pinv = 1.0 / (diag + reg + 1e-12 * max(float(diag.max()), 1e-12))
+                reg = (mu * 1500.0 * inv_s2 / self._obj_power)[:, None, None] * (self.rho ** p)
+                pinv = 1.0 / (diag + reg + 1e-12 * max(float(diag.max()), 1e-30))
 
                 def normal(o):
                     O = torch.fft.fft2(o)
@@ -937,26 +974,29 @@ class PatchMFBD:
             wbar = self._mean_weight_per_channel()
             inv_s2 = 1.0 / (self.oversample * self.oversample)
             diag = (wbar * inv_s2)[:, None, None] * S * self.mbox_sq[None]
-            reg = (mu * wbar * self.K * inv_s2)[:, None, None] * (self.rho ** p)
+            reg = (mu * 1500.0 * inv_s2 / self._obj_power)[:, None, None] * (self.rho ** p)
 
             # Per-channel ADMM penalty rho_admm matched to passband data curvature
             rho_vals = []
             for c in range(self.C):
                 passband = diag[c][self.rho[c] < 0.8]
                 med = float(torch.median(passband)) if passband.numel() > 0 else float(diag[c].max())
-                floor_rho = max(1e-4 * float(diag[c].max()), 1e-12)
+                floor_rho = max(1e-4 * float(diag[c].max()), 1e-30)
                 rho_vals.append(max(1.0 * med, floor_rho))
             rho_admm = torch.tensor(rho_vals, dtype=self.obj.dtype, device=self.device)[:, None, None]
 
-            tv_eff = (float(tv_weight) / self.oversample) * (wbar * self.K)[:, None, None]
+            sig_o = torch.sqrt(self._obj_power)[:, None, None]
+            tv_eff = (30.0 * float(tv_weight) / self.oversample) / sig_o
             use_tv = float(tv_weight) > 0.0
             if use_tv:
                 f_fine = torch.fft.fftfreq(self.Nf, device=self.device, dtype=self.obj.dtype)
                 lap_eig = 4.0 * (torch.sin(math.pi * f_fine)[:, None] ** 2 + torch.sin(math.pi * f_fine)[None, :] ** 2)
-                delta_fine = 1.0 / self.oversample
+                delta_fine = (0.05 / self.oversample) * sig_o
+                eps_tv = (1e-12 * sig_o) ** 2
             else:
                 lap_eig = None
-                delta_fine = 1.0
+                delta_fine = None
+                eps_tv = 1e-24
 
             O_curr = torch.fft.fft2(torch.clamp(self.obj, min=0.0))
             rhs_data = torch.zeros_like(self.obj)
@@ -990,7 +1030,8 @@ class PatchMFBD:
             if use_tv:
                 gy0 = torch.roll(z, -1, dims=-2) - z
                 gx0 = torch.roll(z, -1, dims=-1) - z
-                w_tv0 = tv_eff / torch.clamp(torch.sqrt(gy0 * gy0 + gx0 * gx0 + 1e-24), min=delta_fine)
+                gnorm0 = torch.sqrt(gy0 * gy0 + gx0 * gx0 + eps_tv)
+                w_tv0 = tv_eff / torch.maximum(gnorm0, delta_fine)
             else:
                 w_tv0 = None
             # Exact stateless KKT dual initialization on the active zero-flux set {z == 0}
@@ -1002,14 +1043,14 @@ class PatchMFBD:
                 if use_tv:
                     gy = torch.roll(z, -1, dims=-2) - z
                     gx = torch.roll(z, -1, dims=-1) - z
-                    gnorm = torch.sqrt(gy * gy + gx * gx + 1e-24)
-                    w_tv = tv_eff / torch.clamp(gnorm, min=delta_fine)
+                    gnorm = torch.sqrt(gy * gy + gx * gx + eps_tv)
+                    w_tv = tv_eff / torch.maximum(gnorm, delta_fine)
                     tv_diag = w_tv.mean(dim=(-2, -1), keepdim=True) * lap_eig[None]
                 else:
                     w_tv = None
                     tv_diag = 0.0
 
-                pinv = 1.0 / (diag + reg + rho_admm + tv_diag + 1e-12 * max(float(diag.max()), 1.0))
+                pinv = 1.0 / (diag + reg + rho_admm + tv_diag + 1e-12 * max(float(diag.max()), 1e-30))
 
                 def normal(v):
                     return data_reg_op(v, w_tv) + rho_admm * v
@@ -1097,7 +1138,11 @@ class PatchMFBD:
                     prior_nll += 0.5 * self.lam_temporal * float(dz.pow(2).sum())
             else:
                 m_eff = self.modes * active_mask[None, :] if active_mask is not None else self.modes
-                prior_nll = 0.5 * float(lam_modes) * float(m_eff.pow(2).sum()) * self.n_obs / max(self.K, 1)
+                w_modes = self._mode_l2_weights[None, :]
+                prior_nll = (
+                    0.5 * float(lam_modes) * 2304.0 * float(self.masks.mean())
+                    * float((w_modes * m_eff.pow(2)).sum())
+                )
             return data_nll + prior_nll
 
     def _adr_basin_check(self, adam_steps: int = 35, lr_modes: float = 0.05, lr_shift: float = 0.05,
@@ -1203,6 +1248,8 @@ class PatchMFBD:
 
             opt = torch.optim.Adam(groups)
             O = torch.fft.fft2(self.obj)
+            w_modes = self._mode_l2_weights[None, :]
+            mask_scale = 2304.0 * float(self.masks.mean())
             total = 0.0
             for _ in range(n_steps):
                 opt.zero_grad()
@@ -1210,7 +1257,7 @@ class PatchMFBD:
                 for s in self._chunks():
                     m_s = (modes[s] * active_mask[None, :]) if (active_mask is not None and do_modes) else modes[s]
                     loss = (self._residual_loss(s, m_s, shifts[s], O, adr_vec=adr_param)
-                            + 0.5 * lam_modes * (m_s ** 2).sum() * self.n_obs / self.K) / self.n_obs
+                            + 0.5 * lam_modes * mask_scale * (w_modes * (m_s ** 2)).sum()) / self.n_obs
                     loss.backward()
                     total += float(loss.detach())
                 opt.step()
@@ -1311,7 +1358,7 @@ class PatchMFBD:
         return total
 
     def chi2(self):
-        """Raw unclipped chi^2 / N over observed interior pixels (N = unclipped observed pixels)."""
+        """Complete-data reduced chi^2 / N over all observed interior pixels (unbiased under Tobit floor censoring)."""
         with torch.no_grad():
             O = torch.fft.fft2(self.obj)
             if self.floor_dn is None:
@@ -1319,31 +1366,137 @@ class PatchMFBD:
                 return c / self.n_obs
 
             c_sum = 0.0
-            n_uncens = 0.0
             for s in self._chunks():
                 h = self.otf(self.modes[s], self.shifts[s])
                 m_nat = self._bin_to_native(torch.fft.ifft2(h * O[None]).real)
                 al_s = self._slice_alpha(s, None, m_nat.dtype)
                 b_s = self._slice_b(s, None, m_nat.dtype)
                 pred = al_s * m_nat + b_s
-                y_s = self.data[s, None]
+                y_s = self.data[s, None].to(m_nat.dtype)
                 w_s = self._weights_slice(s, m_nat.dtype)
-                obs_s = (self.obs_mask[s] if self.obs_mask is not None else (w_s > 0).to(m_nat.dtype))
-                fl_s = self._slice_floor(s, m_nat.dtype, target_device=y_s.device)
-                uncens = (y_s > (fl_s + float(self.floor_tol))).to(m_nat.dtype) * obs_s
-                c_sum += float((uncens * w_s * (pred - y_s) ** 2).sum())
-                n_uncens += float(uncens.sum())
-            return c_sum / max(n_uncens, 1.0)
+                obs_s = (self.obs_mask[s].to(m_nat.dtype) if self.obs_mask is not None else (w_s > 0).to(m_nat.dtype))
+                sig_s = (self.sigma[s].to(m_nat.dtype) if self.sigma is not None
+                         else torch.rsqrt(torch.clamp(w_s, min=1e-30)))
+                fl_s = self._slice_floor(s, m_nat.dtype, target_device=pred.device)
+                is_cens = y_s <= (fl_s + float(self.floor_tol))
+                z0 = (fl_s - pred) / sig_s
+                q_cens = 1.0 - z0 * _inv_mills_ratio(z0)
+                q_uncens = w_s * (pred - y_s) ** 2
+                c_sum += float((obs_s * torch.where(is_cens, q_cens, q_uncens)).sum())
+            return c_sum / self.n_obs
 
     def estimate_r0(self, j_fit_max: int = 10) -> dict[str, object]:
-        """Estimate Fried parameter r_0 from fitted dynamic Zernike modes via `fit_r0_from_modes` (M3)."""
+        """Estimate Fried parameter r_0 from fitted dynamic Zernike modes via `fit_r0_from_modes` (M3).
+
+        When `self.r0_mm is not None`, computes the per-frame float64 Gauss-Newton Fisher matrix over
+        `(dy, dx, a_4..a_J)`, Schur-complements out the 2x2 shift block `(dy, dx)`, and passes the mean
+        Laplace posterior covariance diagonal `(F_schur + P_0)^{-1}` to remove MAP Wiener shrinkage bias.
+        """
         dyn = self.modes_dynamic if self.r0_mm is not None else (self.modes - self.modes.mean(dim=0, keepdim=True))
+        post_var = None
+        if self.r0_mm is not None and len(self.js) > 0 and self.K >= 2:
+            with torch.no_grad():
+                w64_dev = torch.device('cpu') if self.device.type == 'mps' else self.device
+                n_j = len(self.js)
+                uy, ux, fy, fx, pupil, basis, w_mat, p_scale, dn_mat = self._build_optics_tensors(
+                    torch.float64, w64_dev
+                )
+                O_c = torch.fft.fft2(_to_wls_f64(self.obj))
+                modes64 = _to_wls_f64(self.modes)
+                shifts64 = _to_wls_f64(self.shifts)
+                av = self.adr_vec
+                adr_pref = (2.0 * math.pi / self.N) if self.oversample == 1 else (2.0 * math.pi * self.oversample / self.Nf)
+                s_fl = float(self.oversample)
+
+                L_inv64 = torch.as_tensor(
+                    np.linalg.solve(self._L_noll_np, np.eye(n_j, dtype=np.float64)),
+                    dtype=torch.float64,
+                    device=w64_dev,
+                )
+                P_0 = L_inv64.T @ L_inv64
+                eye2 = torch.eye(2, dtype=torch.float64, device=w64_dev)[None]
+                eyeJ = torch.eye(n_j, dtype=torch.float64, device=w64_dev)[None]
+                post_diag_sum = torch.zeros(n_j, dtype=torch.float64, device=w64_dev)
+
+                step = max(1, min(16, self.chunk // max(self.M, 1)))
+                for lo in range(0, self.K, step):
+                    sl = slice(lo, min(lo + step, self.K))
+                    kc = sl.stop - sl.start
+                    psf_poly = torch.zeros((kc, self.C, self.Nf, self.Nf), dtype=torch.float64, device=w64_dev)
+                    dpsf_da = torch.zeros((kc, self.C, n_j, self.Nf, self.Nf), dtype=torch.float64, device=w64_dev)
+                    for q in range(self.M):
+                        w_np_q = self._band_weights_np[:, q]
+                        if w_np_q.max() <= 0.0:
+                            continue
+                        w_q = w_mat[:, q]
+                        phase = torch.einsum('kj,cjxy->kcxy', modes64[sl], basis[:, q]) * p_scale[:, q][None, :, None, None]
+                        if av is not None:
+                            dn_q = dn_mat[:, q][None, :, None, None]
+                            phase = phase - adr_pref * dn_q * (av[0] * uy + av[1] * ux)
+                        field = pupil[:, q][None] * torch.exp(1j * phase)
+                        E_q = torch.fft.ifft2(field)
+                        psf_q = E_q.abs() ** 2
+                        denom = psf_q.sum(dim=(-2, -1), keepdim=True)
+                        if w_np_q.min() <= 0.0:
+                            denom = denom.clamp_min(1e-12)
+                        wt_norm = (1.0 / denom) if self.M == 1 else (w_q[None, :, None, None] / denom)
+                        psf_poly = psf_poly + wt_norm * psf_q
+                        for j_idx in range(n_j):
+                            U_j = torch.fft.ifft2(field * basis[:, q, j_idx][None])
+                            d_raw = -2.0 * p_scale[:, q][None, :, None, None] * (torch.conj(E_q) * U_j).imag
+                            dpsf_da[:, :, j_idx] += wt_norm * d_raw
+
+                    ramp = torch.exp(-2j * math.pi * s_fl * (fy[None] * shifts64[sl, 0, None, None]
+                                                             + fx[None] * shifts64[sl, 1, None, None]))
+                    H_poly = torch.fft.fft2(psf_poly) * ramp[:, None]
+                    conv_ft = H_poly * O_c[None]
+                    al_s = _to_wls_f64(self._slice_alpha(sl, None, torch.float32))
+                    dpred_dy = al_s * self._bin_to_native(
+                        torch.fft.ifft2((-2j * math.pi * s_fl * fy[None, None]) * conv_ft).real
+                    )
+                    dpred_dx = al_s * self._bin_to_native(
+                        torch.fft.ifft2((-2j * math.pi * s_fl * fx[None, None]) * conv_ft).real
+                    )
+                    jac_cols = [dpred_dy, dpred_dx]
+                    ramp_O = ramp[:, None] * O_c[None]
+                    for j_idx in range(n_j):
+                        dH_j = torch.fft.fft2(dpsf_da[:, :, j_idx]) * ramp_O
+                        jac_cols.append(al_s * self._bin_to_native(torch.fft.ifft2(dH_j).real))
+
+                    J_mat = torch.stack(jac_cols, dim=-1).reshape(kc, -1, 2 + n_j)
+                    w_s = _to_wls_f64(self._weights_slice(sl, torch.float32)).expand(kc, self.C, self.N, self.N)
+                    if self.floor_dn is not None:
+                        b_s = _to_wls_f64(self._slice_b(sl, None, torch.float32))
+                        pred_s = al_s * self._bin_to_native(torch.fft.ifft2(conv_ft).real) + b_s
+                        y_s = _to_wls_f64(self.data[sl, None])
+                        sig_s = (_to_wls_f64(self.sigma[sl]) if self.sigma is not None
+                                 else torch.rsqrt(torch.clamp(w_s, min=1e-30)))
+                        fl_s = self._slice_floor(sl, torch.float64, target_device=w64_dev)
+                        is_cens = y_s <= (fl_s + float(self.floor_tol))
+                        z0 = (fl_s - pred_s) / sig_s
+                        imr = _inv_mills_ratio(z0)
+                        tobit_curv = torch.clamp(imr * (imr + z0), min=0.0, max=1.0)
+                        w_s = torch.where(is_cens, w_s * tobit_curv, w_s)
+
+                    w_flat = w_s.reshape(kc, -1, 1)
+                    F_mat = torch.matmul(J_mat.transpose(-1, -2), w_flat * J_mat)
+                    F_ss = F_mat[:, :2, :2] + 1e-9 * eye2
+                    F_sa = F_mat[:, :2, 2:]
+                    F_aa = F_mat[:, 2:, 2:]
+                    F_schur = F_aa - torch.matmul(F_sa.transpose(-1, -2), torch.linalg.solve(F_ss, F_sa))
+                    F_schur = 0.5 * (F_schur + F_schur.transpose(-1, -2))
+                    cov_post = torch.linalg.solve(F_schur + P_0[None], eyeJ.expand(kc, n_j, n_j))
+                    post_diag_sum += torch.diagonal(cov_post, dim1=-2, dim2=-1).sum(dim=0)
+
+                post_var = np.maximum((post_diag_sum / float(self.K)).cpu().numpy(), 0.0)
+
         return fit_r0_from_modes(
             dyn,
             self.js,
             aperture_mm=self.telescope.aperture_mm,
             wavelength_nm=self.reference_wavelength_nm,
             j_fit_max=j_fit_max,
+            posterior_variance=post_var,
         )
 
     def run(self, n_outer=14, cg_iter=25, adam_steps=40, mu=1e-3, p=4.0, lam_modes=1e-2,

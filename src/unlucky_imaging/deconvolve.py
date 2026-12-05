@@ -71,12 +71,13 @@ def _per_channel(value, n, name):
 def estimate_bayer_adr_vector(fill, bands, pixel_scale_arcsec: float,
                               pressure_hpa: float = 1006.0, temp_c: float = 20.0,
                               min_shift_px: float = 0.5,
-                              max_rel_residual: float = 0.25) -> tuple[float, float] | None:
+                              max_rel_residual: float = 0.15) -> tuple[float, float] | None:
     """Estimate the post-ADC atmospheric dispersion vector kappa = tan(z)*(cos psi, sin psi) from
     inter-channel (R - G, B - G) shifts of a 3-channel Bayer stack via 2-DoF Ciddor regression.
 
-    Returns (kappa_y, kappa_x) when |dx_{B-R}| >= min_shift_px and the Ciddor collinearity
-    relative residual is < max_rel_residual, else None (rejecting intrinsic colour gradients).
+    Returns (kappa_y, kappa_x) when |dx_{B-R}| >= min_shift_px, the Ciddor collinearity relative
+    residual is < max_rel_residual, and the saturated soft-silhouette shift agrees within 25% of
+    |dx_{B-R}|, else None (rejecting intrinsic colour-temperature dipoles and albedo gradients).
     """
     fill_arr = np.asarray(fill, dtype=np.float64)
     if fill_arr.shape[0] != 3 or len(bands) != 3:
@@ -86,6 +87,15 @@ def estimate_bayer_adr_vector(fill, bands, pixel_scale_arcsec: float,
     dx_bg = np.asarray(shifts[2], dtype=np.float64)
     span_br = float(np.hypot(*(dx_bg - dx_rg)))
     if not np.isfinite(span_br) or span_br < min_shift_px:
+        return None
+
+    sil = np.stack([
+        np.tanh(np.maximum(fill_arr[c], 0.0) / (0.15 * max(float(np.percentile(fill_arr[c], 99.9)), 1e-6)))
+        for c in range(3)
+    ])
+    _, sh_sil = align_channels(sil, ref=1)
+    sil_mismatch = float(np.hypot(*((sh_sil[2] - sh_sil[0]) - (dx_bg - dx_rg))))
+    if not np.isfinite(sil_mismatch) or (sil_mismatch / span_br) >= 0.25:
         return None
 
     n_bars = [
@@ -149,6 +159,7 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
                sed='solar', adr='auto', zenith_deg=0.0, dispersion_deg=0.0,
                pressure_hpa=1006.0, temp_c=20.0, oversample: int | str = 1,
                object_mode: str = 'unconstrained', r0_mm: float | None = None,
+               r0_wavelength_nm: float = 500.0,
                lam_static: float = 0.4, lam_temporal: float = 0.0,
                fit_photometry: bool = False, floor_dn: float | None = None,
                target_cutoff_max_cyc_px: float | None = None, tv_weight: float = 0.0,
@@ -169,6 +180,9 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     C = 3 if bayer else 1
     z_deg = validate_zenith_deg(zenith_deg)
     ciddor_refractivity(550.0, pressure_hpa=pressure_hpa, temp_c=temp_c)
+    r0_wl = float(r0_wavelength_nm)
+    if not math.isfinite(r0_wl) or r0_wl <= 0.0:
+        raise ValueError(f'r0_wavelength_nm must be finite and > 0, got {r0_wavelength_nm!r}')
 
     bsize = int(block_size)
     if bsize < 1:
@@ -302,6 +316,24 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
            else (' (undersampled: cutoff > 0.5)' if max(cut_max) > 0.5 else '')))
     if adr_vec is not None:
         log(f'intra-band ADR active: kappa = ({adr_vec[0]:+.3f}, {adr_vec[1]:+.3f})')
+    if object_mode != 'point' and z_eff >= 30.0:
+        wide_bands = [
+            b.name for b in bands
+            if (b.max_wavelength_nm - b.min_wavelength_nm) / b.effective_wavelength_nm > 0.30
+        ]
+        if wide_bands:
+            log(
+                f'warning: wide bandpass ({", ".join(wide_bands)}, fractional bandwidth > 0.30) at '
+                f'z_eff = {z_eff:.1f} deg >= 30 deg assumes a spatially uniform SED; multi-colour '
+                'targets may suffer differential colour refraction'
+            )
+    if huntsman_meta is not None and huntsman_meta.get('exptime_s') is not None:
+        exp_s = float(huntsman_meta['exptime_s'])
+        if math.isfinite(exp_s) and exp_s >= 0.005:
+            log(
+                f'warning: exposure time {1e3 * exp_s:.1f} ms >= 5 ms exceeds typical Greenwood '
+                'coherence time (~1 ms); finite-exposure wind blur may inflate fitted Zernike RMS'
+            )
 
     ys = patch_origins(H, patch, stride, bayer)
     xs = patch_origins(W, patch, stride, bayer)
@@ -350,8 +382,13 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
         sigma0 = np.sqrt(var_map).astype(np.float32)
     valid_mask0 = np.asarray(valid_mmap[idx[0]], bool) if valid_mmap is not None else None
 
+    floor0_val = (
+        (float(eff_floor[0]) if np.ndim(eff_floor) == 1 else float(eff_floor))
+        if eff_floor is not None else None
+    )
     video_idx = meta.get('frame_indices')
-    diag = dict(frame0=frame0, sigma0=sigma0, valid_mask0=valid_mask0, frame0_index=int(idx[0]),
+    diag = dict(frame0=frame0, sigma0=sigma0, valid_mask0=valid_mask0, floor0=floor0_val,
+                frame0_index=int(idx[0]),
                 frame0_video_index=int(video_idx[idx[0]]) if video_idx else -1, chi2_history=[], patch_yx=[])
     if (object_mode == 'point' or r0_mm is not None) and n_outer > 0:
         shift_only_outer = min(3, max(1, n_outer // 3) if n_outer >= 3 else n_outer - 1)
@@ -375,6 +412,7 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
                   pressure_hpa=float(pressure_hpa), temp_c=float(temp_c),
                   oversample=int(s_eff), object_mode=str(object_mode), block_size=int(bsize),
                   r0_mm=float(r0_mm) if r0_mm is not None else None,
+                  r0_wavelength_nm=r0_wl,
                   lam_static=float(lam_static), lam_temporal=float(lam_temporal),
                   fit_photometry=bool(fit_photometry),
                   floor_dn=float(np.mean(eff_floor)) if eff_floor is not None else None,
@@ -421,7 +459,7 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
             adr_vec=adr_vec, pressure_hpa=pressure_hpa, temp_c=temp_c,
             oversample=s_eff, object_mode=object_mode, sigma_map=sig_patch, valid_mask=val_patch,
             fit_photometry=fit_photometry, floor_dn=eff_floor,
-            r0_mm=r0_mm, lam_static=lam_static, lam_temporal=lam_temporal,
+            r0_mm=r0_mm, r0_wavelength_nm=r0_wl, lam_static=lam_static, lam_temporal=lam_temporal,
             target_cutoff_max_cyc_px=eff_target_cap, fit_adr=fit_adr,
         )
         dec.shifts = (init - init.mean(0)).to(dec.device)
@@ -493,11 +531,18 @@ def _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, ela
     fill_fine = fill if s_eff == 1 else np.repeat(np.repeat(fill, s_eff, axis=-2), s_eff, axis=-1)
     planet_fine = planet if s_eff == 1 else np.repeat(np.repeat(planet, s_eff, axis=0), s_eff, axis=1)
 
-    alpha = np.where(w_all > 1e-11, w_act / np.maximum(w_all, 1e-12), 0.0)
-    norm_fine = np.maximum(w_act, 1e-12)
     norm_nat = np.maximum(w_act_nat, 1e-12)
-    target = alpha * acc['t'] / norm_fine + (1 - alpha) * fill_fine
-    obj = alpha * acc['o'] / norm_fine + (1 - alpha) * fill_fine
+    if params.get('object_mode') == 'point':
+        is_act = w_act > 1e-11
+        alpha = is_act.astype(np.float64)
+        norm_fine = np.where(is_act, w_act, 1.0)
+        target = np.where(is_act, acc['t'] / norm_fine, 0.0)
+        obj = np.where(is_act, acc['o'] / norm_fine, 0.0)
+    else:
+        alpha = np.where(w_all > 1e-11, w_act / np.maximum(w_all, 1e-12), 0.0)
+        norm_fine = np.maximum(w_act, 1e-12)
+        target = alpha * acc['t'] / norm_fine + (1 - alpha) * fill_fine
+        obj = alpha * acc['o'] / norm_fine + (1 - alpha) * fill_fine
 
     shifts = np.zeros((target.shape[0], 2))
     if params['align_channels']:
@@ -536,6 +581,8 @@ def _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, ela
     )
     if diag.get('valid_mask0') is not None:
         npz_payload['valid_mask0'] = np.asarray(diag['valid_mask0'], bool)
+    if diag.get('floor0') is not None:
+        npz_payload['floor0'] = np.float64(diag['floor0'])
     np.savez(out_dir / f'{stem}.npz', **npz_payload)
 
     if wf_records:

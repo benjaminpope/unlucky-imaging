@@ -198,15 +198,18 @@ def noll_cholesky(js, d_over_r0: float = 1.0, dtype=np.float64) -> np.ndarray:
 
 
 def fit_r0_from_modes(modes_dynamic, js, aperture_mm: float, wavelength_nm: float,
-                      j_fit_max: int = 10) -> dict[str, object]:
+                      j_fit_max: int = 10, posterior_variance=None) -> dict[str, object]:
     """Estimate Fried's coherence length r_0 from fitted dynamic Zernike modes via unweighted OLS.
 
     Restricts the regression strictly to well-resolved low radial orders `5 <= j <= min(j_max, j_fit_max)`
     (default astigmatism, coma, and trefoil, excluding j = 4 defocus if static focus is unseparated and
-    excluding higher radial orders attenuated by MAP Wiener shrinkage).
+    excluding higher radial orders attenuated by MAP Wiener shrinkage). When `posterior_variance` is
+    supplied (e.g. mean per-frame Schur-Laplace diagonal covariance from `PatchMFBD.estimate_r0`), it is
+    added to `empirical_variance` before fitting `slope` to remove Wiener MAP shrinkage bias.
 
-    Returns a JSON-serializable dict containing `r0_mm`, `d_over_r0`, `fwhm_kolm_arcsec`,
-    `empirical_variance`, `theoretical_variance`, and `fit_js`.
+    Returns a JSON-serializable dict containing `r0_mm` (at `wavelength_nm`), `wavelength_nm`,
+    `r0_500_mm`, `d_over_r0`, `fwhm_kolm_arcsec`, `fwhm_kolm_500_arcsec`, `empirical_variance`,
+    `debiased_variance`, `theoretical_variance`, and `fit_js`.
     """
     ap_mm = float(aperture_mm)
     wl_nm = float(wavelength_nm)
@@ -240,19 +243,39 @@ def fit_r0_from_modes(modes_dynamic, js, aperture_mm: float, wavelength_nm: floa
 
     c_noll = np.diag(noll_covariance(js_list, d_over_r0=1.0))
     emp_var = np.var(arr, axis=0, ddof=1)
-    slope = float(np.sum(emp_var[sel] * c_noll[sel]) / np.sum(c_noll[sel] ** 2))
+    if posterior_variance is not None:
+        if torch.is_tensor(posterior_variance):
+            post_var = posterior_variance.detach().cpu().to(torch.float64).numpy().ravel()
+        else:
+            post_var = np.asarray(posterior_variance, dtype=np.float64).ravel()
+        if post_var.shape != (len(js_list),) or not np.all(np.isfinite(post_var)) or np.any(post_var < 0.0):
+            raise ValueError(
+                f'posterior_variance must be a finite non-negative 1-D sequence of length {len(js_list)}, '
+                f'got shape {post_var.shape}'
+            )
+        total_var = emp_var + post_var
+    else:
+        total_var = emp_var.copy()
+
+    slope = float(np.sum(total_var[sel] * c_noll[sel]) / np.sum(c_noll[sel] ** 2))
     if slope <= 0.0:
         raise ValueError('empirical dynamic mode variance on 5 <= j <= j_fit_max must be strictly positive')
 
     d_over_r0 = float(slope ** (3.0 / 5.0))
     r0_mm = ap_mm / d_over_r0
     fwhm_kolm_arcsec = float(0.98 * (wl_nm * 1e-9) / (r0_mm * 1e-3) / ARCSEC)
+    r0_500_mm = float(r0_mm * ((500.0 / wl_nm) ** 1.2))
+    fwhm_kolm_500_arcsec = float(0.98 * 500e-9 / (r0_500_mm * 1e-3) / ARCSEC)
 
     return {
         'r0_mm': r0_mm,
+        'wavelength_nm': wl_nm,
+        'r0_500_mm': r0_500_mm,
         'd_over_r0': d_over_r0,
         'fwhm_kolm_arcsec': fwhm_kolm_arcsec,
+        'fwhm_kolm_500_arcsec': fwhm_kolm_500_arcsec,
         'empirical_variance': emp_var.tolist(),
+        'debiased_variance': total_var.tolist(),
         'theoretical_variance': (c_noll * (d_over_r0 ** (5.0 / 3.0))).tolist(),
         'fit_js': [j for j, m in zip(js_list, sel) if m],
     }

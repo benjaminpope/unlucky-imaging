@@ -210,7 +210,7 @@ def _upstream_reference_patch_mfbd(frames, masks, telescope, wavelengths_nm, mod
         pupils.append(cover / 16.0)
         r = torch.sqrt(uy ** 2 + ux ** 2) / rc
         th = torch.atan2(uy, ux)
-        inside = (r <= 1.0).float()
+        inside = (cover > 0).float()
         bases.append(torch.stack([zernike(j, torch.clamp(r, max=1.0), th) * inside for j in js]))
     pupil = torch.stack(pupils)
     basis = torch.stack(bases)

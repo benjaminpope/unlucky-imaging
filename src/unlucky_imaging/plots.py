@@ -19,6 +19,7 @@ import numpy as np
 
 from .align import align_channels
 from .cfa import bilinear_demosaic, channel_masks
+from .huntsman import _inv_mills_np
 
 
 def _rgb_or_mono(mosaic, pattern):
@@ -115,10 +116,20 @@ def diagnostic_plots(out_dir, stem='mfbd', log=print):
         _show(ax[1, 0], np.nan_to_num(disp_model), scale_nat, 'MFBD forward model of that frame')
         fig.colorbar(cm.ScalarMappable(norm=colors.Normalize(0, 1), cmap='gray'), ax=ax[1, 0], shrink=0.85,
                      label='linear intensity')
-        z = np.where(valid, (frame0 - model0) / sigma0, np.nan)
+        raw_z = (frame0 - model0) / sigma0
+        if 'floor0' in d:
+            floor0 = float(d['floor0'])
+            cens = valid & (frame0 <= (floor0 + 1e-5))
+            z0 = np.where(valid, (floor0 - model0) / sigma0, 0.0)
+            imr = _inv_mills_np(z0)
+            z = np.where(~valid, np.nan, np.where(cens, -imr, raw_z))
+            z2 = np.where(~valid, np.nan, np.where(cens, 1.0 - z0 * imr, raw_z ** 2))
+            chi = float(np.nanmean(z2)) if valid.any() else float('nan')
+        else:
+            z = np.where(valid, raw_z, np.nan)
+            chi = float(np.nanmean(z ** 2)) if valid.any() else float('nan')
         cmap = plt.get_cmap('RdBu_r').with_extremes(bad='0.75')
         hz = ax[1, 1].imshow(z, cmap=cmap, vmin=-5, vmax=5, interpolation='nearest')
-        chi = float(np.nanmean(z ** 2)) if valid.any() else float('nan')
         ax[1, 1].set_title(f'residual (frame - model)/sigma, chi2/N = {chi:.2f}', fontsize=10)
         fig.colorbar(hz, ax=ax[1, 1], shrink=0.85, label='z-score')
     else:

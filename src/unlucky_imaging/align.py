@@ -55,6 +55,10 @@ def measure_shift(img, ref, mask, max_shift=16, n_iter=8):
         gy, gx = _gradients(s)
         A = np.stack([s[mask], np.ones(mask.sum()), gy[mask], gx[mask]], 1)
         (a, b, cy, cx), *_ = np.linalg.lstsq(A, ref[mask], rcond=None)
+        std_r = max(float(np.std(ref[mask])), 1e-12)
+        std_s = float(np.std(s[mask]))
+        if not np.isfinite(a) or std_s <= 1e-12 or abs(a) * min(std_s, 1.0) <= 1e-8 * std_r:
+            break
         # s(x + e) ~ s + e . grad s, so the fitted gradient coefficients give e = (cy, cx) / a
         step = np.array([cy, cx]) / a
         d += step
