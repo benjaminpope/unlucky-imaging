@@ -32,7 +32,7 @@ from .bandpass import (
 )
 from .cfa import bilinear_demosaic, channel_masks
 from .huntsman import block_interleaved_indices
-from .optics import Telescope
+from .optics import Telescope, fit_r0_from_modes
 from .solver import PatchMFBD, estimate_shifts, resolve_oversample, select_device
 
 DEFAULT_WAVELENGTHS = {'bayer': (650.0, 530.0, 460.0), 'mono': (550.0,)}
@@ -497,7 +497,17 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
                 patch_flux = float(lum[y:y + patch, x:x + patch].mean())
                 if float(np.sum(np.var(dyn_arr[:, cal_cols], axis=0, ddof=1))) > 0.0 and patch_flux > best_r0_flux:
                     best_r0_flux = patch_flux
-                    params['r0_estimate'] = dict(dec.estimate_r0(), patch_yx=[int(y), int(x)])
+                    try:
+                        r0_dict = dec.estimate_r0()
+                    except ValueError:
+                        r0_dict = fit_r0_from_modes(
+                            dyn_arr,
+                            dec.js,
+                            aperture_mm=telescope.aperture_mm,
+                            wavelength_nm=dec.reference_wavelength_nm,
+                        )
+                        r0_dict['noise_limited'] = True
+                    params['r0_estimate'] = dict(r0_dict, patch_yx=[int(y), int(x)])
 
         diag['chi2_history'].append(hist)
         diag['patch_yx'].append((y, x))

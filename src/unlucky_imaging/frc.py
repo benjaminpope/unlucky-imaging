@@ -53,11 +53,12 @@ def frc_thresholds(n):
     """Hann-windowed 3-sigma white-noise envelope and van Heel & Schatz (2005) half-bit curve.
 
     A separable 2-D Hann window has noise-equivalent bandwidth `enbw_2d = 1.5**2 = 2.25`, reducing
-    the number of independent Fourier samples in a ring of `n` pixels to `n_eff = max(n / 2.25, 1)`.
+    the number of independent real Fourier degrees of freedom in a full-plane `fft2` ring of `n`
+    pixels (`n / 2` independent complex modes = `n` real components) to `n_eff = max(n / 2.25, 1)`.
     """
     enbw_2d = 2.25
     n_eff = np.maximum(np.asarray(n, dtype=np.float64) / enbw_2d, 1.0)
-    noise_3sigma = np.minimum(1.0, 3.0 / np.sqrt(np.maximum(n_eff / 2.0, 0.5)))
+    noise_3sigma = np.minimum(1.0, 3.0 / np.sqrt(np.maximum(n_eff, 1.0)))
     half_bit = (0.2071 + 1.9102 / np.sqrt(n_eff)) / (1.2071 + 0.9102 / np.sqrt(n_eff))
     return noise_3sigma, half_bit
 
@@ -103,7 +104,27 @@ def planet_box(img, level=0.1, margin=8):
     return y0, y1, x0, x1
 
 
-def _xc_peak_zscore(mov_2d: np.ndarray, ref_2d: np.ndarray, max_shift: int) -> float:
+def _passband_n_eff(shape: tuple[int, int], cut_cyc_px: np.ndarray, oversample: int = 1) -> float:
+    """Analytical passband spatial degrees of freedom N_{eff,0} = (sum_{q!=0} OTF_0^2)^2 / sum_{q!=0} OTF_0^4."""
+    from .optics import ideal_otf
+
+    h, w = int(shape[0]), int(shape[1])
+    if h * w < 2:
+        return 1.0
+    fr_nat = float(oversample) * np.hypot(np.fft.fftfreq(h)[:, None], np.fft.fftfreq(w)[None, :])
+    cuts = [max(float(c), 1e-6) for c in np.ravel(cut_cyc_px)]
+    otf0 = np.mean([ideal_otf(fr_nat / c) for c in cuts], axis=0)
+    otf0[0, 0] = 0.0
+    w_q = otf0 ** 2
+    s1 = float(np.sum(w_q))
+    s2 = float(np.sum(w_q ** 2))
+    if s1 <= 1e-30 or s2 <= 1e-30:
+        return float(max(h * w - 1, 1))
+    return min(float(h * w - 1), (s1 * s1) / s2)
+
+
+def _xc_peak_zscore(mov_2d: np.ndarray, ref_2d: np.ndarray, max_shift: int,
+                    n_eff: float | None = None) -> float:
     """Peak normalized FFT cross-correlation z-score within +/- max_shift pixels."""
     u = np.asarray(mov_2d, dtype=np.float64)
     v = np.asarray(ref_2d, dtype=np.float64)
@@ -118,7 +139,8 @@ def _xc_peak_zscore(mov_2d: np.ndarray, ref_2d: np.ndarray, max_shift: int) -> f
     xx = np.fft.fftfreq(w) * w
     valid_lag = (np.abs(yy)[:, None] <= max_shift) & (np.abs(xx)[None, :] <= max_shift)
     peak = float(np.max(xc[valid_lag])) if np.any(valid_lag) else float(np.max(xc))
-    return peak * math.sqrt(float(u.size - 1))
+    dof = float(u.size - 1) if n_eff is None else max(float(n_eff), 1.0)
+    return peak * math.sqrt(dof)
 
 
 def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 / 7.0, plot=True, log=print):
@@ -168,10 +190,12 @@ def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 
     from scipy.ndimage import binary_dilation
     from .align import measure_shift, shift_image
 
-    ref_2d = np.asarray(e['target'], np.float64).mean(0)[y0:y1, x0:x1] if 'target' in e else A.mean(0)[y0:y1, x0:x1]
-    mov_2d = np.asarray(o['target'], np.float64).mean(0)[y0:y1, x0:x1] if 'target' in o else B_raw.mean(0)[y0:y1, x0:x1]
+    use_target = ('target' in e) and ('target' in o)
+    ref_2d = np.asarray(e['target'], np.float64).mean(0)[y0:y1, x0:x1] if use_target else A.mean(0)[y0:y1, x0:x1]
+    mov_2d = np.asarray(o['target'], np.float64).mean(0)[y0:y1, x0:x1] if use_target else B_raw.mean(0)[y0:y1, x0:x1]
     max_sh = max(8, 4 * s)
-    xc_z = _xc_peak_zscore(mov_2d, ref_2d, max_shift=max_sh)
+    n_eff_0 = _passband_n_eff(ref_2d.shape, cut, oversample=s) if use_target else float(max(ref_2d.size - 1, 1))
+    xc_z = _xc_peak_zscore(mov_2d, ref_2d, max_shift=max_sh, n_eff=n_eff_0)
     dy_fine = dx_fine = 0.0
     if xc_z >= 6.0 and float(np.ptp(ref_2d)) > 1e-12 and float(np.ptp(mov_2d)) > 1e-12:
         reg_mask = ref_2d > (float(ref_2d.min()) + 0.05 * float(np.ptp(ref_2d)))

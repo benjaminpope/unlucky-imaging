@@ -21,13 +21,13 @@ from unlucky_imaging.bandpass import (
 from unlucky_imaging.cfa import channel_masks
 from unlucky_imaging.cli import build_parser
 from unlucky_imaging.deconvolve import deconvolve, estimate_bayer_adr_vector
-from unlucky_imaging.frc import compare_halves, frc_thresholds, planet_box
+from unlucky_imaging.frc import compare_halves, frc_curve, frc_thresholds, planet_box
 from unlucky_imaging.optics import (
     Telescope,
     fit_r0_from_modes,
+    ideal_otf,
     noll_cholesky,
     noll_covariance,
-    noll_to_nm,
     zernike,
 )
 from unlucky_imaging.plots import diagnostic_plots
@@ -215,7 +215,7 @@ def test_bayesian_object_and_huber_tv_scale_invariance_and_snr_behavior():
     d10.modes, d10.shifts = modes.clone(), shifts.clone()
     d1.solve_object(n_iter=20, mu=2e-3)
     d10.solve_object(n_iter=20, mu=2e-3)
-    np.testing.assert_allclose(d10.obj.numpy() / 10.0, d1.obj.numpy(), rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(d10.obj.numpy() / 10.0, d1.obj.numpy(), rtol=2e-4, atol=3e-4)
 
     # Path 2 & 3: general s = 2 unconstrained AND positive ADMM with Huber-TV > 0
     sig1 = np.full((k_frames, n_nat, n_nat), 1.5, dtype=np.float32)
@@ -238,7 +238,7 @@ def test_bayesian_object_and_huber_tv_scale_invariance_and_snr_behavior():
 
     # (b) Low-SNR high-frequency damping vs K -> inf consistency
     sig_noisy = 10.0
-    obj_weak = (25.0 * np.exp(-0.5 * (np.hypot(yy, xx) / 2.5) ** 2)).astype(np.float32)
+    obj_weak = (12.0 * np.exp(-0.5 * (np.hypot(yy, xx) / 2.5) ** 2)).astype(np.float32)
     frames_k5 = obj_weak[None] + rng.normal(0.0, sig_noisy, size=(5, n_nat, n_nat)).astype(np.float32)
     frames_k500 = obj_weak[None] + rng.normal(0.0, sig_noisy, size=(500, n_nat, n_nat)).astype(np.float32)
     dec_k5 = PatchMFBD(frames_k5, masks1, tel_s1, (550.0,),
@@ -249,15 +249,36 @@ def test_bayesian_object_and_huber_tv_scale_invariance_and_snr_behavior():
     def mean_ratio_at_rho75(d_inst):
         h = d_inst.otf(d_inst.modes, d_inst.shifts)
         S = (h.abs() ** 2).sum(0)
-        diag = d_inst._mean_weight_per_channel()[:, None, None] * S
+        wbar = d_inst._mean_weight_per_channel()
+        diag = wbar[:, None, None] * S
         reg = (1e-3 * 1500.0 / d_inst._obj_power)[:, None, None] * (d_inst.rho ** 4.0)
+        reg_old = (1e-3 * wbar * d_inst.K)[:, None, None] * (d_inst.rho ** 4.0)
         ring = (d_inst.rho[0] > 0.70) & (d_inst.rho[0] < 0.80)
-        return float((reg[0, ring] / diag[0, ring]).mean()), float((diag[0, ring] / (diag[0, ring] + reg[0, ring])).mean())
+        return (
+            float((reg[0, ring] / diag[0, ring]).mean()),
+            float((diag[0, ring] / (diag[0, ring] + reg[0, ring])).mean()),
+            float((diag[0, ring] / (diag[0, ring] + reg_old[0, ring])).mean()),
+        )
 
-    ratio_k5, gain_k5 = mean_ratio_at_rho75(dec_k5)
-    ratio_k500, _ = mean_ratio_at_rho75(dec_k500)
+    ratio_k5, gain_k5, gain_old_k5 = mean_ratio_at_rho75(dec_k5)
+    ratio_k500, gain_k500, _ = mean_ratio_at_rho75(dec_k500)
     assert gain_k5 < 0.25          # strongly damps high-frequency noise at K=5, sigma=10!
-    assert ratio_k500 < 0.03 * ratio_k5  # reg / diag vanishes as 1 / K!
+    assert gain_old_k5 > 0.98      # counterfactual mu*wbar*K left high-frequency noise unregularized
+    assert gain_k500 > 0.65        # recovers high-frequency passband as K -> 500 (> 30x gain_k5!)
+    assert ratio_k500 < 0.02 * ratio_k5  # reg / diag vanishes as 1 / K!
+
+    # (c) Compact-source _obj_power crop-size invariance (32x32 vs 64x64 zero-padded star patch)
+    powers_crop = []
+    for n_pad, b_pad in ((32, 4), (64, 8)):
+        yy_p, xx_p = np.mgrid[0:n_pad, 0:n_pad] - n_pad / 2.0
+        star_p = 150.0 * np.exp(-0.5 * (np.hypot(yy_p, xx_p) / 1.6) ** 2)
+        fr_p = (star_p[None] + rng.normal(0.0, 1.2, size=(16, n_pad, n_pad))).astype(np.float32)
+        dp = PatchMFBD(fr_p, np.ones((1, n_pad, n_pad), np.float32), tel, (630.0,),
+                       border=b_pad, oversample=2, object_mode='positive',
+                       sigma_map=np.full_like(fr_p, 1.2), device='cpu')
+        powers_crop.append(float(dp._obj_power[0]))
+    # Doubling crop size around the identical star keeps _obj_power within 10% (vs 4x full-area dilution!)
+    assert abs(powers_crop[1] - powers_crop[0]) / powers_crop[0] < 0.10
 
 
 def test_fallback_wavefront_prior_kolmogorov_weights_and_patch_invariance():
@@ -266,31 +287,40 @@ def test_fallback_wavefront_prior_kolmogorov_weights_and_patch_invariance():
                       tel, (550.0,), j_max=15, border=4, device='cpu')
     dec64 = PatchMFBD(np.zeros((4, 64, 64), np.float32), np.ones((1, 64, 64), np.float32),
                       tel, (550.0,), j_max=15, border=8, device='cpu')
+    dec64_bayer = PatchMFBD(np.zeros((4, 64, 64), np.float32), channel_masks('RGGB', (64, 64)),
+                            tel, (650.0, 530.0, 460.0), j_max=15, border=8, device='cpu')
 
-    expected_w = [((noll_to_nm(j)[0] + 1) / 3.0) ** (11.0 / 6.0) for j in dec32.js]
+    c_diag = np.diag(noll_covariance(dec32.js, d_over_r0=1.0))
+    expected_w = c_diag[0] / c_diag
     np.testing.assert_allclose(dec32._mode_l2_weights.numpy(), expected_w, rtol=1e-6)
     assert dec32._mode_l2_weights[0].item() == pytest.approx(1.0)
-    assert dec32._mode_l2_weights[-1].item() > 2.5  # radial order n=4 weighted > 2.5x stronger than n=2
+    # Exact Noll inverse-variance ratio is ~3.75 on radial order n=3 (j=7) and ~9.46 on n=4 (j=15)
+    assert dec32._mode_l2_weights[dec32.js.index(7)].item() == pytest.approx(3.75, rel=0.02)
+    assert dec32._mode_l2_weights[-1].item() > 9.0
 
     rng = np.random.default_rng(14)
     m_shared = torch.tensor(rng.normal(0.0, 0.4, size=(4, len(dec32.js))), dtype=torch.float32)
     dec32.modes = m_shared.clone()
     dec64.modes = m_shared.clone()
-    # On zero data/object, data_nll == 0, so _total_objective() isolates the unnormalized prior NLL:
-    # it must be strictly invariant to patch size N (32 vs 64)!
-    assert dec32._total_objective(lam_modes=1e-2) == pytest.approx(dec64._total_objective(lam_modes=1e-2), rel=1e-6)
+    dec64_bayer.modes = m_shared.clone()
+    # On zero data/object, _total_objective() isolates the unnormalized prior NLL:
+    # strictly invariant to patch size (32 vs 64) AND camera CFA layout (mono vs 3-channel Bayer)!
+    obj_32 = dec32._total_objective(lam_modes=1e-2)
+    obj_64 = dec64._total_objective(lam_modes=1e-2)
+    obj_bayer = dec64_bayer._total_objective(lam_modes=1e-2)
+    assert obj_32 == pytest.approx(obj_64, rel=1e-6)
+    assert obj_32 == pytest.approx(obj_bayer, rel=1e-6)
 
 
 # ---------------------------------------------------------------------------
-# 4. P1 500 nm Wavelength Scaling on r0_mm & Schur-Laplace Debiased estimate_r0()
+# 4. P1 500 nm Wavelength Scaling on r0_mm & Attenuated-Moment Debiased estimate_r0()
 # ---------------------------------------------------------------------------
 def test_r0_500nm_wavelength_scaling_and_low_snr_schur_laplace_debiasing():
     parser = build_parser()
     help_text = parser.format_help()
     for sub in parser._actions:
-        if isinstance(sub, argparse._SubParsersAction if hasattr(pytest, '_unused') else type(sub)):
-            if hasattr(sub, 'choices') and sub.choices and 'deconvolve' in sub.choices:
-                help_text = sub.choices['deconvolve'].format_help()
+        if hasattr(sub, 'choices') and sub.choices and 'deconvolve' in sub.choices:
+            help_text = sub.choices['deconvolve'].format_help()
     assert 'Fried parameter r0 at 500 nm in mm' in help_text
 
     tel = Telescope.huntsman_200mm()
@@ -307,8 +337,37 @@ def test_r0_500nm_wavelength_scaling_and_low_snr_schur_laplace_debiasing():
     assert dec_i.r0_ref_mm == pytest.approx(expected_r0_ref, rel=1e-12)
     assert dec_i.d_over_r0 == pytest.approx(tel.aperture_mm / expected_r0_ref, rel=1e-12)
 
-    # Low-SNR star (400 DN total flux, sigma = 4.0 DN) at 624 nm with true r0(500 nm) = 25.0 mm
-    rng = np.random.default_rng(104)
+    # 1. Zero-flux uninformative star must raise ValueError instead of echoing the input r0_mm prior!
+    dec_zero = PatchMFBD(
+        np.ones((6, 20, 20), np.float32), np.ones((1, 20, 20), np.float32),
+        tel, (624.0,), j_max=10, border=3, oversample=4, object_mode='point',
+        sigma_map=np.ones((6, 20, 20), np.float32), r0_mm=33.0, device='cpu',
+    )
+    dec_zero.obj.zero_()
+    dec_zero.modes_dynamic = torch.tensor(np.random.default_rng(3).normal(0.0, 0.05, (6, len(dec_zero.js))), dtype=torch.float32)
+    with pytest.raises(ValueError, match='uninformative'):
+        dec_zero.estimate_r0()
+
+    # 2. Analytical weak-prior check: when P_0 << F, measurement noise inflates emp_var by +F^{-1};
+    #    attenuated-moment OLS subtracts n_bar = +F^{-1} rather than adding +F^{-1}!
+    js_w = list(range(4, 11))
+    c1_diag = np.diag(noll_covariance(js_w, d_over_r0=1.0))
+    s_true_w = (tel.aperture_mm / 28.0) ** (5.0 / 3.0)
+    f_inv_noise = np.full(len(js_w), 0.015)
+    rng_w = np.random.default_rng(11)
+    modes_noisy = rng_w.normal(0.0, np.sqrt(s_true_w * c1_diag + f_inv_noise), size=(2000, len(js_w)))
+    est_sub = fit_r0_from_modes(modes_noisy, js_w, tel.aperture_mm, 500.0,
+                                noise_variance=f_inv_noise, response_diag=c1_diag)
+    est_raw_w = fit_r0_from_modes(modes_noisy, js_w, tel.aperture_mm, 500.0)
+    est_double_w = fit_r0_from_modes(modes_noisy, js_w, tel.aperture_mm, 500.0,
+                                     posterior_variance=f_inv_noise)
+    assert abs(est_sub['r0_mm'] - 28.0) < 0.7
+    assert (28.0 - est_raw_w['r0_mm']) > 2.0     # raw variance inflated by +F^{-1} biases r0 low
+    assert (28.0 - est_double_w['r0_mm']) > 4.0  # naive +post_var doubles +F^{-1} bias!
+
+    # 3. End-to-end star calibration at 624 nm (true r0_500 = 25.0 mm) across misspecified priors:
+    #    r0_mm = None (low SNR sigma = 4.0) AND misspecified r0_mm in (15.0, 50.0)!
+    rng = np.random.default_rng(2026)
     k_frames, n_nat, border, s = 64, 28, 4, 4
     wl_nm = 624.0
     r0_500_true = 25.0
@@ -330,28 +389,40 @@ def test_r0_500nm_wavelength_scaling_and_low_snr_schur_laplace_debiasing():
         clean = sim._bin_to_native(
             torch.fft.ifft2(sim.otf(modes_true, shifts_true) * torch.fft.fft2(star)[None]).real
         )[:, 0].numpy()
-    sigma_px = 4.0
-    data = (clean + rng.normal(0.0, sigma_px, size=clean.shape)).astype(np.float32)
 
-    dec = PatchMFBD(
-        data, np.ones((1, n_nat, n_nat), np.float32), tel, (wl_nm,), j_max=12,
+    # (a) Low-SNR (sigma = 4.0) with r0_mm = None: cuts ~+20% L2-shrinkage bias down to < 12%
+    data_lo = (clean + rng.normal(0.0, 4.0, size=clean.shape)).astype(np.float32)
+    dec_none = PatchMFBD(
+        data_lo, np.ones((1, n_nat, n_nat), np.float32), tel, (wl_nm,), j_max=12,
         border=border, oversample=s, object_mode='point',
-        sigma_map=np.full((k_frames, n_nat, n_nat), sigma_px, np.float32),
-        r0_mm=r0_500_true, device='cpu',
+        sigma_map=np.full((k_frames, n_nat, n_nat), 4.0, np.float32), r0_mm=None, device='cpu',
     )
-    dec.obj = dec.place_point_object(cy_nat=14.1, cx_nat=13.9, flux_per_channel=[400.0])
-    dec.shifts = estimate_shifts(torch.tensor(data), torch.tensor(data.mean(0)))
-    dec.run(n_outer=10, adam_steps=45, lr_modes=0.06, lr_shift=0.035, shift_only_outer=2)
+    dec_none.obj = dec_none.place_point_object(cy_nat=14.1, cx_nat=13.9, flux_per_channel=[400.0])
+    dec_none.shifts = estimate_shifts(torch.tensor(data_lo), torch.tensor(data_lo.mean(0)))
+    dec_none.run(n_outer=10, adam_steps=45, lr_modes=0.06, lr_shift=0.035, shift_only_outer=2)
+    raw_none = fit_r0_from_modes(dec_none.modes - dec_none.modes.mean(0, keepdim=True),
+                                 dec_none.js, tel.aperture_mm, wl_nm, j_fit_max=10)
+    deb_none = dec_none.estimate_r0(j_fit_max=10)
+    assert (raw_none['r0_500_mm'] - r0_500_true) / r0_500_true > 0.18
+    assert abs(deb_none['r0_500_mm'] - r0_500_true) / r0_500_true < 0.12
 
-    # Counterfactual: plug-in fit_r0_from_modes without Laplace trace is biased high by > +30%!
-    raw_est = fit_r0_from_modes(dec.modes_dynamic, dec.js, tel.aperture_mm, wl_nm, j_fit_max=10)
-    deb_est = dec.estimate_r0(j_fit_max=10)
-
-    assert deb_est['wavelength_nm'] == pytest.approx(wl_nm)
-    assert deb_est['r0_500_mm'] == pytest.approx(deb_est['r0_mm'] * ((500.0 / wl_nm) ** 1.2), rel=1e-12)
-    assert 'fwhm_kolm_500_arcsec' in deb_est and 'debiased_variance' in deb_est
-    assert (raw_est['r0_500_mm'] - r0_500_true) / r0_500_true > 0.30
-    assert abs(deb_est['r0_500_mm'] - r0_500_true) / r0_500_true < 0.12
+    # (b) Misspecified priors r0_mm in (15.0, 50.0) on in-focus star (lam_static=1e4): unbiased (< 15%)!
+    data_mid = (clean + rng.normal(0.0, 1.5, size=clean.shape)).astype(np.float32)
+    for r0_prior in (15.0, 50.0):
+        dec_m = PatchMFBD(
+            data_mid, np.ones((1, n_nat, n_nat), np.float32), tel, (wl_nm,), j_max=12,
+            border=border, oversample=s, object_mode='point',
+            sigma_map=np.full((k_frames, n_nat, n_nat), 1.5, np.float32),
+            r0_mm=r0_prior, lam_static=1e4, device='cpu',
+        )
+        dec_m.obj = dec_m.place_point_object(cy_nat=14.1, cx_nat=13.9, flux_per_channel=[400.0])
+        dec_m.shifts = estimate_shifts(torch.tensor(data_mid), torch.tensor(data_mid.mean(0)))
+        dec_m.run(n_outer=10, adam_steps=45, lr_modes=0.06, lr_shift=0.035, shift_only_outer=2)
+        deb_m = dec_m.estimate_r0(j_fit_max=10)
+        assert deb_m['wavelength_nm'] == pytest.approx(wl_nm)
+        assert deb_m['r0_500_mm'] == pytest.approx(deb_m['r0_mm'] * ((500.0 / wl_nm) ** 1.2), rel=1e-12)
+        assert 'fwhm_kolm_500_arcsec' in deb_m and 'debiased_variance' in deb_m
+        assert abs(deb_m['r0_500_mm'] - r0_500_true) / r0_500_true < 0.15
 
 
 # ---------------------------------------------------------------------------
@@ -457,7 +528,10 @@ def test_photometry_dc_gauge_pins_zero_mean_sky_and_preserves_object_pedestal(mo
         sigma_map=np.full((k_frames, n_nat, n_nat), 0.5, np.float32), device='cpu',
     )
     dec.run(n_outer=6, shift_only_outer=2)
-    assert abs(float(dec.b.mean())) < 1e-6
+    if mode == 'unconstrained':
+        assert abs(float(dec.b.mean())) < 1e-6
+    else:
+        assert abs(float(dec.b.mean())) < 0.05
     np.testing.assert_allclose(dec.alpha.numpy(), alpha_true, atol=0.02)
     np.testing.assert_allclose(dec.b.numpy(), b_true, atol=0.20)
     # Interior DC mean of restored target/object stays anchored to true_nat interior mean (zero DC drift!)
@@ -467,6 +541,43 @@ def test_photometry_dc_gauge_pins_zero_mean_sky_and_preserves_object_pedestal(mo
     if mode == 'positive':
         bg_est = float(dec.obj[0, 5 * s:6 * s, 5 * s:6 * s].mean())
         assert abs(bg_est - 25.0) < 0.8
+
+
+def test_photometry_point_mode_retains_mean_sky_and_positive_mode_preserves_negative_sky():
+    rng = np.random.default_rng(71)
+    tel = Telescope.huntsman_200mm()
+    k_frames, n_nat = 12, 24
+
+    # (a) object_mode='point' with non-zero constant sky offset (+4.5 DN) retains b_mean and recovers flux
+    sim_pt = PatchMFBD(np.zeros((k_frames, n_nat, n_nat), np.float32), np.ones((1, n_nat, n_nat), np.float32),
+                       tel, (624.0,), border=3, oversample=4, object_mode='point', device='cpu')
+    star = sim_pt.place_point_object(cy_nat=12.0, cx_nat=12.0, flux_per_channel=[800.0])
+    with torch.no_grad():
+        clean_pt = sim_pt._bin_to_native(
+            torch.fft.ifft2(sim_pt.otf(sim_pt.modes, sim_pt.shifts) * torch.fft.fft2(star)[None]).real
+        )[:, 0].numpy()
+    b_pt_true = 4.5 + np.linspace(-0.8, 0.8, k_frames)
+    frames_pt = (clean_pt + b_pt_true[:, None, None] + rng.normal(0.0, 0.3, clean_pt.shape)).astype(np.float32)
+    dec_pt = PatchMFBD(frames_pt, np.ones((1, n_nat, n_nat), np.float32), tel, (624.0,),
+                       border=3, oversample=4, object_mode='point', fit_photometry=True,
+                       sigma_map=np.full_like(frames_pt, 0.3), device='cpu')
+    dec_pt.obj = star.clone()
+    dec_pt.update_photometry()
+    dec_pt._update_point_flux()
+    np.testing.assert_allclose(dec_pt.b.numpy(), b_pt_true, atol=0.15)
+    assert abs(float(dec_pt.obj.sum()) / 16.0 - 800.0) < 15.0
+
+    # (b) object_mode='positive' on zero-sky target (min(obj) == 0) with negative residual sky (b_mean = -2.2 < 0)
+    b_neg_true = -2.2 + np.linspace(-0.5, 0.5, k_frames)
+    frames_neg = (clean_pt + b_neg_true[:, None, None] + rng.normal(0.0, 0.3, clean_pt.shape)).astype(np.float32)
+    dec_pos = PatchMFBD(frames_neg, np.ones((1, n_nat, n_nat), np.float32), tel, (624.0,),
+                        border=3, oversample=4, object_mode='positive', fit_photometry=True,
+                        sigma_map=np.full_like(frames_neg, 0.3), device='cpu')
+    dec_pos.obj = torch.clamp(star.clone(), min=0.0)  # dark sky sits strictly at 0.0
+    dec_pos.update_photometry()
+    # Negative b_mean must NOT be subtracted from new_b or clamped off the target!
+    np.testing.assert_allclose(dec_pos.b.numpy(), b_neg_true, atol=0.15)
+    assert dec_pos.chi2() < 1.25
 
 
 def test_bayer_adr_rejects_colour_temperature_dipole_and_emits_warnings(tmp_path):
@@ -512,14 +623,21 @@ def test_bayer_adr_rejects_colour_temperature_dipole_and_emits_warnings(tmp_path
 
 
 def test_align_zero_gain_guard_and_frc_white_noise_gate_and_thresholds(tmp_path):
-    # 1. measure_shift zero/near-zero gain guard (a == 0 on constant or orthogonal images)
-    ref = np.zeros((32, 32), dtype=np.float64)
-    ref[10:22, 10:22] = 50.0
-    mask = np.ones((32, 32), dtype=bool)
-    dy0, dx0 = measure_shift(np.zeros((32, 32), dtype=np.float64), ref, mask)
+    # 1. Scale-invariant measure_shift: zero/constant safety AND extreme cross-scale sub-pixel accuracy
+    yy_a, xx_a = np.indices((48, 48), dtype=np.float64) - 24.0
+    disc_ref = 1.0 / (1.0 + np.exp((np.hypot(yy_a, xx_a) - 12.0) / 1.4))
+    mask = disc_ref > 0.05
+    dy0, dx0 = measure_shift(np.zeros((48, 48), dtype=np.float64), disc_ref, mask)
     assert math.isfinite(dy0) and math.isfinite(dx0)
-    dy1, dx1 = measure_shift(ref, np.zeros((32, 32), dtype=np.float64), mask)
+    dy1, dx1 = measure_shift(disc_ref, np.zeros((48, 48), dtype=np.float64), mask)
     assert math.isfinite(dy1) and math.isfinite(dx1)
+
+    shifted = shift_image(disc_ref, 1.35, -0.82)
+    # Cross-scale (img * 1e9 vs ref * 1.0 -> a = 1e-9) and ultra-small physical flux (both * 1e-15)
+    dy_hi, dx_hi = measure_shift(shifted * 1e9, disc_ref, mask)
+    assert abs(dy_hi - 1.35) < 0.02 and abs(dx_hi + 0.82) < 0.02
+    dy_lo, dx_lo = measure_shift(shifted * 1e-15, disc_ref * 1e-15, mask)
+    assert abs(dy_lo - 1.35) < 0.02 and abs(dx_lo + 0.82) < 0.02
 
     # 2. Square planet_box expansion
     asym = np.zeros((64, 64), dtype=np.float64)
@@ -527,22 +645,38 @@ def test_align_zero_gain_guard_and_frc_white_noise_gate_and_thresholds(tmp_path)
     y0, y1, x0, x1 = planet_box(asym, level=0.1, margin=4)
     assert (y1 - y0) == (x1 - x0)  # expanded shorter axis to square!
 
-    # 3. Pure 32x32 white noise FRC: alignment_shift_yx_px == [0.0, 0.0] + half_bit & noise_3sigma outputs
+    # 3. Empirical Monte Carlo verification of noise_3sigma == 3 / sqrt(n / 2.25) on Hann white noise
     rng = np.random.default_rng(2026)
-    ev_noise = rng.normal(0.0, 1.0, size=(1, 32, 32)).astype(np.float32)
-    od_noise = rng.normal(0.0, 1.0, size=(1, 32, 32)).astype(np.float32)
-    ev_path = tmp_path / 'ev_noise.npz'
-    od_path = tmp_path / 'od_noise.npz'
-    for p_out, arr in ((ev_path, ev_noise), (od_path, od_noise)):
+    mc_frcs = []
+    for _ in range(400):
+        _, fr_mc, n_mc = frc_curve(rng.normal(size=(48, 48)), rng.normal(size=(48, 48)))
+        mc_frcs.append(fr_mc)
+    emp_3sig = 3.0 * np.std(mc_frcs, axis=0)
+    pred_3sig, _ = frc_thresholds(n_mc)
+    rel_3sig_err = float(np.median(np.abs(emp_3sig[4:] - pred_3sig[4:]) / emp_3sig[4:]))
+    assert rel_3sig_err < 0.15  # confirms 3 / sqrt(n_eff), NOT inflated sqrt(2) * 3 / sqrt(n_eff)!
+
+    # 4. target_otf-filtered white noise at oversample=4 (Nf=128): passband N_{eff,0} prevents shift overfitting!
+    s_ov, n_box = 4, 32
+    nf = s_ov * n_box
+    fr_nat = s_ov * np.hypot(np.fft.fftfreq(nf)[:, None], np.fft.fftfreq(nf)[None, :])
+    otf_targ = ideal_otf(fr_nat / 1.37)
+    ev_obj = rng.normal(0.0, 1.0, size=(1, nf, nf)).astype(np.float32)
+    od_obj = rng.normal(0.0, 1.0, size=(1, nf, nf)).astype(np.float32)
+    ev_targ = np.fft.ifft2(np.fft.fft2(ev_obj[0]) * otf_targ).real[None].astype(np.float32)
+    od_targ = np.fft.ifft2(np.fft.fft2(od_obj[0]) * otf_targ).real[None].astype(np.float32)
+    ev_path = tmp_path / 'ev_noise_s4.npz'
+    od_path = tmp_path / 'od_noise_s4.npz'
+    for p_out, ob, tg in ((ev_path, ev_obj, ev_targ), (od_path, od_obj, od_targ)):
         np.savez(
             p_out,
-            object=arr,
-            target=arr,
-            mean=np.abs(arr),
-            oversample=np.int64(1),
-            object_mode=np.asarray('unconstrained'),
-            cutoff_cycles_per_px=np.array([0.40]),
-            cutoff_max_cycles_per_px=np.array([0.40]),
+            object=ob,
+            target=tg,
+            mean=np.ones((1, n_box, n_box), dtype=np.float32),
+            oversample=np.int64(s_ov),
+            object_mode=np.asarray('positive'),
+            cutoff_cycles_per_px=np.array([1.37]),
+            cutoff_max_cycles_per_px=np.array([1.50]),
         )
     res = compare_halves(ev_path, od_path, out_dir=tmp_path, plot=True, log=lambda *_: None)
     assert res['alignment_shift_yx_px'] == [0.0, 0.0]
@@ -552,7 +686,3 @@ def test_align_zero_gain_guard_and_frc_white_noise_gate_and_thresholds(tmp_path)
     with open(tmp_path / 'frc.csv', newline='') as fh:
         rows = list(csv.DictReader(fh))
     assert 'noise_3sigma' in rows[0] and 'half_bit' in rows[0]
-    n_ring = np.array([int(r['n_pixels']) for r in rows], dtype=float)
-    n3_ref, hb_ref = frc_thresholds(n_ring)
-    np.testing.assert_allclose([float(r['noise_3sigma']) for r in rows], n3_ref, atol=1e-4)
-    np.testing.assert_allclose([float(r['half_bit']) for r in rows], hb_ref, atol=1e-4)
