@@ -49,14 +49,22 @@ def measure_shift(img, ref, mask, max_shift=16, n_iter=8):
     xc[(np.abs(yy)[:, None] > max_shift) | (np.abs(xx)[None, :] > max_shift)] = -np.inf
     py, px = np.unravel_index(np.argmax(xc), xc.shape)
     d = np.array([yy[py], xx[px]])
-    # Gauss-Newton on ref ~ a * img(x + d) + b
+    # Gauss-Newton on ref ~ a * img(x + d) + b (columns normalized by std_s for scale invariance)
+    std_r = float(np.std(ref[mask]))
+    if not np.isfinite(std_r) or std_r <= 0.0:
+        return float(d[0]), float(d[1])
     for _ in range(n_iter):
         s = shift_image(img, -d[0], -d[1])
+        std_s = float(np.std(s[mask]))
+        if not np.isfinite(std_s) or std_s <= 0.0:
+            break
         gy, gx = _gradients(s)
-        A = np.stack([s[mask], np.ones(mask.sum()), gy[mask], gx[mask]], 1)
-        (a, b, cy, cx), *_ = np.linalg.lstsq(A, ref[mask], rcond=None)
-        # s(x + e) ~ s + e . grad s, so the fitted gradient coefficients give e = (cy, cx) / a
-        step = np.array([cy, cx]) / a
+        A = np.stack([s[mask] / std_s, np.ones(mask.sum()), gy[mask] / std_s, gx[mask] / std_s], 1)
+        (a_u, b, cy_u, cx_u), *_ = np.linalg.lstsq(A, ref[mask], rcond=None)
+        if not np.isfinite(a_u) or abs(a_u) <= 1e-8 * std_r:
+            break
+        # s(x + e) ~ s + e . grad s, so the fitted gradient coefficients give e = (cy_u, cx_u) / a_u
+        step = np.array([cy_u, cx_u]) / a_u
         d += step
         if np.abs(step).max() < 1e-3:
             break

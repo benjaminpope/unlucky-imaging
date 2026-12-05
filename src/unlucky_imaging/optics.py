@@ -198,15 +198,23 @@ def noll_cholesky(js, d_over_r0: float = 1.0, dtype=np.float64) -> np.ndarray:
 
 
 def fit_r0_from_modes(modes_dynamic, js, aperture_mm: float, wavelength_nm: float,
-                      j_fit_max: int = 10) -> dict[str, object]:
+                      j_fit_max: int = 10, posterior_variance=None,
+                      noise_variance=None, response_diag=None) -> dict[str, object]:
     """Estimate Fried's coherence length r_0 from fitted dynamic Zernike modes via unweighted OLS.
 
     Restricts the regression strictly to well-resolved low radial orders `5 <= j <= min(j_max, j_fit_max)`
     (default astigmatism, coma, and trefoil, excluding j = 4 defocus if static focus is unseparated and
     excluding higher radial orders attenuated by MAP Wiener shrinkage).
 
-    Returns a JSON-serializable dict containing `r0_mm`, `d_over_r0`, `fwhm_kolm_arcsec`,
-    `empirical_variance`, `theoretical_variance`, and `fit_js`.
+    When `noise_variance` (`n_bar_j = mean_k[(W_k Sigma_post,k)_jj]`) and `response_diag`
+    (`a_bar_j = mean_k[(W_k C_Noll(1) W_k^T)_jj]`) are supplied by `PatchMFBD.estimate_r0`, solves the
+    prior-unbiased attenuated-moment regression `emp_var[sel] - n_bar[sel] ~ s * a_bar[sel]` so that
+    misspecified input `r0_mm` priors are never echoed and measurement-noise variance is subtracted
+    rather than added in the weak-prior limit.
+
+    Returns a JSON-serializable dict containing `r0_mm` (at `wavelength_nm`), `wavelength_nm`,
+    `r0_500_mm`, `d_over_r0`, `fwhm_kolm_arcsec`, `fwhm_kolm_500_arcsec`, `empirical_variance`,
+    `debiased_variance`, `theoretical_variance`, and `fit_js`.
     """
     ap_mm = float(aperture_mm)
     wl_nm = float(wavelength_nm)
@@ -240,19 +248,64 @@ def fit_r0_from_modes(modes_dynamic, js, aperture_mm: float, wavelength_nm: floa
 
     c_noll = np.diag(noll_covariance(js_list, d_over_r0=1.0))
     emp_var = np.var(arr, axis=0, ddof=1)
-    slope = float(np.sum(emp_var[sel] * c_noll[sel]) / np.sum(c_noll[sel] ** 2))
+    if (noise_variance is None) != (response_diag is None):
+        raise ValueError('provide both noise_variance and response_diag together, or neither')
+
+    if noise_variance is not None and response_diag is not None:
+        n_bar = (noise_variance.detach().cpu().to(torch.float64).numpy().ravel()
+                 if torch.is_tensor(noise_variance) else np.asarray(noise_variance, dtype=np.float64).ravel())
+        a_bar = (response_diag.detach().cpu().to(torch.float64).numpy().ravel()
+                 if torch.is_tensor(response_diag) else np.asarray(response_diag, dtype=np.float64).ravel())
+        if n_bar.shape != (len(js_list),) or not np.all(np.isfinite(n_bar)) or np.any(n_bar < 0.0):
+            raise ValueError(
+                f'noise_variance must be a finite non-negative 1-D sequence of length {len(js_list)}, '
+                f'got shape {n_bar.shape}'
+            )
+        if a_bar.shape != (len(js_list),) or not np.all(np.isfinite(a_bar)) or np.any(a_bar < 0.0):
+            raise ValueError(
+                f'response_diag must be a finite non-negative 1-D sequence of length {len(js_list)}, '
+                f'got shape {a_bar.shape}'
+            )
+        denom_a = float(np.sum(a_bar[sel] ** 2))
+        if denom_a <= 1e-30:
+            raise ValueError('wavefront Fisher response on 5 <= j <= j_fit_max is uninformative (zero flux)')
+        sig_var = emp_var - n_bar
+        slope = float(np.sum(sig_var[sel] * a_bar[sel]) / denom_a)
+        total_var = np.where(a_bar > 1e-30, sig_var * (c_noll / np.maximum(a_bar, 1e-30)), 0.0)
+    elif posterior_variance is not None:
+        if torch.is_tensor(posterior_variance):
+            post_var = posterior_variance.detach().cpu().to(torch.float64).numpy().ravel()
+        else:
+            post_var = np.asarray(posterior_variance, dtype=np.float64).ravel()
+        if post_var.shape != (len(js_list),) or not np.all(np.isfinite(post_var)) or np.any(post_var < 0.0):
+            raise ValueError(
+                f'posterior_variance must be a finite non-negative 1-D sequence of length {len(js_list)}, '
+                f'got shape {post_var.shape}'
+            )
+        total_var = emp_var + post_var
+        slope = float(np.sum(total_var[sel] * c_noll[sel]) / np.sum(c_noll[sel] ** 2))
+    else:
+        total_var = emp_var.copy()
+        slope = float(np.sum(total_var[sel] * c_noll[sel]) / np.sum(c_noll[sel] ** 2))
+
     if slope <= 0.0:
-        raise ValueError('empirical dynamic mode variance on 5 <= j <= j_fit_max must be strictly positive')
+        raise ValueError('debiased dynamic mode variance on 5 <= j <= j_fit_max must be strictly positive')
 
     d_over_r0 = float(slope ** (3.0 / 5.0))
     r0_mm = ap_mm / d_over_r0
     fwhm_kolm_arcsec = float(0.98 * (wl_nm * 1e-9) / (r0_mm * 1e-3) / ARCSEC)
+    r0_500_mm = float(r0_mm * ((500.0 / wl_nm) ** 1.2))
+    fwhm_kolm_500_arcsec = float(0.98 * 500e-9 / (r0_500_mm * 1e-3) / ARCSEC)
 
     return {
         'r0_mm': r0_mm,
+        'wavelength_nm': wl_nm,
+        'r0_500_mm': r0_500_mm,
         'd_over_r0': d_over_r0,
         'fwhm_kolm_arcsec': fwhm_kolm_arcsec,
+        'fwhm_kolm_500_arcsec': fwhm_kolm_500_arcsec,
         'empirical_variance': emp_var.tolist(),
+        'debiased_variance': total_var.tolist(),
         'theoretical_variance': (c_noll * (d_over_r0 ** (5.0 / 3.0))).tolist(),
         'fit_js': [j for j, m in zip(js_list, sel) if m],
     }

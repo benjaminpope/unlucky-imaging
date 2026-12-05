@@ -122,7 +122,7 @@ All files go to the work directory (`-o`).
 | `mfbd_patches.csv` | per patch: χ²/N before and after fitting, rms wavefront, rms shift, run time |
 | `mfbd.json` | all parameters and a run summary |
 | `aligned_stack.npy`, `prep.json`, `preview.png` | the prepared frames, their metadata and noise calibration, and a quick-look average |
-| `frc.png`, `frc.csv`, `frc.json` | resolution check (with `--frc` or the `frc` command) |
+| `frc.png`, `frc.csv`, `frc.json` | resolution check (with `--frc` or the `frc` command), including Hann-corrected (`ENBW = 2.25`) `noise_3sigma` and van Heel & Schatz (2005) `half_bit` (`f_half_bit`) threshold curves |
 
 `--half even/odd` runs write `mfbd_even*` and `mfbd_odd*`; `--tag NAME` inserts `NAME` after
 `mfbd`.
@@ -251,12 +251,13 @@ the result fades into the plain average over the patch overlap, so there are no 
 ### 6. Resolution check (`--frc`)
 
 Deconvolving the even- and odd-numbered frames separately gives two reconstructions with
-independent noise. Their **Fourier ring correlation** (FRC) measures, at each spatial frequency
-(scale), how well the two agree: near 1 for real detail, near 0 where noise dominates. The
-frequency where the FRC drops below 1/7 is a common, conventional estimate of the finest detail
-reliably restored. The full data set has twice the frames of each half, so its expected FRC,
-2·FRC/(1+FRC), is also reported. `frc.png` plots the curves against frequency, with each color's
-diffraction cutoff marked.
+independent noise, cropped to a square target box around the joint mean and co-registered only when
+their passband-normalized cross-correlation peak exceeds $z \ge 6$. Their **Fourier ring
+correlation** (FRC) measures, at each spatial frequency (scale), how well the two agree: near 1 for
+real detail, near 0 where noise dominates. Alongside the conventional 1/7 threshold and full-dataset
+2·FRC/(1+FRC) curve, `frc.csv`, `frc.json`, and `frc.png` report the 2-D Hann-corrected
+(`ENBW = 2.25`) $3\sigma$ white-noise envelope (`noise_3sigma`) and the van Heel & Schatz (2005)
+half-bit threshold (`half_bit`, `f_half_bit`), with each channel's diffraction cutoff marked.
 
 ---
 
@@ -296,7 +297,7 @@ diffraction cutoff marked.
 | `--wavelengths` | off (colour) / `550` (mono) | explicit monochromatic wavelength(s) in nm (`R,G,B` or single mono value; mutually exclusive with `--bandpass`) |
 | `--oversample` | `1` (`auto` in `huntsman`) | sub-pixel super-resolution factor $s$ (`auto` chooses minimal $s \ge 1$ keeping $c(\lambda_{\min}) / s < 0.48$) |
 | `--object-mode` | `unconstrained` (`positive` in `huntsman`) | `unconstrained` PCG, `positive` Fourier-preconditioned ADMM ($z \ge 0$), or `point` ($s^2 F_{\mathrm{init}}$ impulse for stellar PSF, $r_0$, and `--fit-adr` calibration) |
-| `--r0-mm` | off | Fried parameter $r_0$ (mm) activating Cholesky-whitened Noll (1976) static + dynamic wavefront priors (`--lam-static`, `--lam-temporal`) |
+| `--r0-mm` | off | Fried parameter $r_0$ at 500 nm (mm), scaled to each band's reference wavelength as $(\lambda_{\mathrm{ref}} / 500\,\mathrm{nm})^{6/5}$, activating Cholesky-whitened Noll (1976) static + dynamic wavefront priors (`--lam-static`, `--lam-temporal`) |
 | `--fit-photometry` | off | per-frame throughput $\alpha_k$ ($\langle\alpha\rangle = 1$) and sky offset $b_k$ via centred `float64` WLS |
 | `--floor-dn` | off | sky-subtracted floor threshold activating the left-censored Tobit negative log-likelihood |
 | `--target-cutoff-max` | off | optional upper spatial-frequency cap (cycles per native pixel) on the ideal target OTF |

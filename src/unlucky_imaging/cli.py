@@ -188,7 +188,7 @@ def _add_deconv_args(p, huntsman_defaults: bool = False):
                    default='positive' if huntsman_defaults else 'unconstrained',
                    help='object solver mode: unconstrained PCG, positive ADMM, or frozen point source')
     g.add_argument('--r0-mm', type=float,
-                   help='Fried parameter r0 in mm activating Cholesky-whitened Noll static+dynamic wavefront prior')
+                   help='Fried parameter r0 at 500 nm in mm activating Cholesky-whitened Noll static+dynamic wavefront prior')
     g.add_argument('--lam-static', type=float, default=0.4,
                    help='L2 prior weight on shared static lens aberrations when --r0-mm is set (default: 0.4)')
     g.add_argument('--lam-temporal', type=float, default=0.0,

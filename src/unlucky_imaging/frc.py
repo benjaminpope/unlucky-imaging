@@ -15,6 +15,7 @@ cutoff D/lambda.
 """
 import csv
 import json
+import math
 import pathlib
 
 import numpy as np
@@ -48,28 +49,98 @@ def frc_curve(a, b, oversample: int = 1):
     return (np.arange(nb) + 0.5) * df * s, num / np.sqrt(da * db + 1e-300), n
 
 
+def frc_thresholds(n):
+    """Hann-windowed 3-sigma white-noise envelope and van Heel & Schatz (2005) half-bit curve.
+
+    A separable 2-D Hann window has noise-equivalent bandwidth `enbw_2d = 1.5**2 = 2.25`, reducing
+    the number of independent real Fourier degrees of freedom in a full-plane `fft2` ring of `n`
+    pixels (`n / 2` independent complex modes = `n` real components) to `n_eff = max(n / 2.25, 1)`.
+    """
+    enbw_2d = 2.25
+    n_eff = np.maximum(np.asarray(n, dtype=np.float64) / enbw_2d, 1.0)
+    noise_3sigma = np.minimum(1.0, 3.0 / np.sqrt(np.maximum(n_eff, 1.0)))
+    half_bit = (0.2071 + 1.9102 / np.sqrt(n_eff)) / (1.2071 + 0.9102 / np.sqrt(n_eff))
+    return noise_3sigma, half_bit
+
+
 def crossing(freq, curve, threshold, smooth=3):
     """First frequency (linear interpolation, after a running mean over `smooth` rings and
     skipping the lowest ring) where the curve falls below threshold; NaN if it never does."""
     c = np.convolve(np.pad(curve, smooth // 2, mode='edge'), np.ones(smooth) / smooth, mode='valid')
-    below = np.nonzero(c[1:] < threshold)[0]
+    thr = np.broadcast_to(np.asarray(threshold, dtype=np.float64), c.shape)
+    below = np.nonzero(c[1:] < thr[1:])[0]
     if below.size == 0:
         return float('nan')
     i = below[0] + 1
-    d0, d1 = float(c[i - 1] - threshold), float(c[i] - threshold)
+    d0, d1 = float(c[i - 1] - thr[i - 1]), float(c[i] - thr[i])
     if not (np.isfinite(d0) and np.isfinite(d1)) or abs(d0 - d1) < 1e-30:
         return float(freq[i])
     return float(freq[i - 1] + d0 / (d0 - d1) * (freq[i] - freq[i - 1]))
 
 
 def planet_box(img, level=0.1, margin=8):
-    """Bounding box (y0, y1, x0, x1) of pixels brighter than level * max, plus a margin."""
+    """Square bounding box (y0, y1, x0, x1) of pixels brighter than level * max, plus a margin,
+    clamped to image bounds so the 2-D Hann window is isotropic whenever possible."""
     h, w = img.shape
     yy, xx = np.nonzero(img > level * img.max())
     if yy.size == 0:
-        return 0, h, 0, w
-    return (max(int(yy.min()) - margin, 0), min(int(yy.max()) + margin + 1, h),
-            max(int(xx.min()) - margin, 0), min(int(xx.max()) + margin + 1, w))
+        y0, y1, x0, x1 = 0, h, 0, w
+    else:
+        y0 = max(int(yy.min()) - margin, 0)
+        y1 = min(int(yy.max()) + margin + 1, h)
+        x0 = max(int(xx.min()) - margin, 0)
+        x1 = min(int(xx.max()) + margin + 1, w)
+    side = max(y1 - y0, x1 - x0)
+    side_y = min(side, h)
+    side_x = min(side, w)
+    if (y1 - y0) < side_y:
+        cy = (y0 + y1) // 2
+        y0 = max(0, min(cy - side_y // 2, h - side_y))
+        y1 = y0 + side_y
+    if (x1 - x0) < side_x:
+        cx = (x0 + x1) // 2
+        x0 = max(0, min(cx - side_x // 2, w - side_x))
+        x1 = x0 + side_x
+    return y0, y1, x0, x1
+
+
+def _passband_n_eff(shape: tuple[int, int], cut_cyc_px: np.ndarray, oversample: int = 1) -> float:
+    """Analytical passband spatial degrees of freedom N_{eff,0} = (sum_{q!=0} OTF_0^2)^2 / sum_{q!=0} OTF_0^4."""
+    from .optics import ideal_otf
+
+    h, w = int(shape[0]), int(shape[1])
+    if h * w < 2:
+        return 1.0
+    fr_nat = float(oversample) * np.hypot(np.fft.fftfreq(h)[:, None], np.fft.fftfreq(w)[None, :])
+    cuts = [max(float(c), 1e-6) for c in np.ravel(cut_cyc_px)]
+    otf0 = np.mean([ideal_otf(fr_nat / c) for c in cuts], axis=0)
+    otf0[0, 0] = 0.0
+    w_q = otf0 ** 2
+    s1 = float(np.sum(w_q))
+    s2 = float(np.sum(w_q ** 2))
+    if s1 <= 1e-30 or s2 <= 1e-30:
+        return float(max(h * w - 1, 1))
+    return min(float(h * w - 1), (s1 * s1) / s2)
+
+
+def _xc_peak_zscore(mov_2d: np.ndarray, ref_2d: np.ndarray, max_shift: int,
+                    n_eff: float | None = None) -> float:
+    """Peak normalized FFT cross-correlation z-score within +/- max_shift pixels."""
+    u = np.asarray(mov_2d, dtype=np.float64)
+    v = np.asarray(ref_2d, dtype=np.float64)
+    u0 = u - u.mean()
+    v0 = v - v.mean()
+    denom = float(np.linalg.norm(u0) * np.linalg.norm(v0))
+    if not np.isfinite(denom) or denom <= 1e-30 or u.size < 2:
+        return 0.0
+    xc = np.fft.ifft2(np.fft.fft2(u0) * np.conj(np.fft.fft2(v0))).real / denom
+    h, w = u.shape
+    yy = np.fft.fftfreq(h) * h
+    xx = np.fft.fftfreq(w) * w
+    valid_lag = (np.abs(yy)[:, None] <= max_shift) & (np.abs(xx)[None, :] <= max_shift)
+    peak = float(np.max(xc[valid_lag])) if np.any(valid_lag) else float(np.max(xc))
+    dof = float(u.size - 1) if n_eff is None else max(float(n_eff), 1.0)
+    return peak * math.sqrt(dof)
 
 
 def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 / 7.0, plot=True, log=print):
@@ -98,11 +169,13 @@ def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 
     cut_max = np.asarray(e['cutoff_max_cycles_per_px'], float) if 'cutoff_max_cycles_per_px' in e else cut
     names = CHANNEL_NAMES.get(A.shape[0], tuple(str(i) for i in range(A.shape[0])))
 
-    y0_n, y1_n, x0_n, x1_n = planet_box(e['mean'].mean(0))
+    joint_mean = 0.5 * (np.asarray(e['mean'], np.float64) + np.asarray(o['mean'], np.float64)).mean(0)
+    y0_n, y1_n, x0_n, x1_n = planet_box(joint_mean)
     y0, y1, x0, x1 = s * y0_n, s * y1_n, s * x0_n, s * x1_n
     if s > 1:
         hf, wf = A.shape[-2], A.shape[-1]
-        min_h, min_w = min(32 * s, hf), min(32 * s, wf)
+        side_min = max(32 * s, y1 - y0, x1 - x0)
+        min_h, min_w = min(side_min, hf), min(side_min, wf)
         if (y1 - y0) < min_h:
             cy = (y0 + y1) // 2
             y0 = max(0, min(cy - min_h // 2, hf - min_h))
@@ -113,22 +186,27 @@ def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 
             x1 = x0 + min_w
 
     # Remove the arbitrary 2-DoF global translation gauge between independent blind halves
+    # only when cross-correlation peak significance exceeds z >= 6.0 (avoiding white-noise overfitting)
     from scipy.ndimage import binary_dilation
     from .align import measure_shift, shift_image
 
-    ref_2d = np.asarray(e['target'], np.float64).mean(0)[y0:y1, x0:x1] if 'target' in e else A.mean(0)[y0:y1, x0:x1]
-    mov_2d = np.asarray(o['target'], np.float64).mean(0)[y0:y1, x0:x1] if 'target' in o else B_raw.mean(0)[y0:y1, x0:x1]
+    use_target = ('target' in e) and ('target' in o)
+    ref_2d = np.asarray(e['target'], np.float64).mean(0)[y0:y1, x0:x1] if use_target else A.mean(0)[y0:y1, x0:x1]
+    mov_2d = np.asarray(o['target'], np.float64).mean(0)[y0:y1, x0:x1] if use_target else B_raw.mean(0)[y0:y1, x0:x1]
+    max_sh = max(8, 4 * s)
+    n_eff_0 = _passband_n_eff(ref_2d.shape, cut, oversample=s) if use_target else float(max(ref_2d.size - 1, 1))
+    xc_z = _xc_peak_zscore(mov_2d, ref_2d, max_shift=max_sh, n_eff=n_eff_0)
     dy_fine = dx_fine = 0.0
-    if float(np.ptp(ref_2d)) > 1e-12 and float(np.ptp(mov_2d)) > 1e-12:
+    if xc_z >= 6.0 and float(np.ptp(ref_2d)) > 1e-12 and float(np.ptp(mov_2d)) > 1e-12:
         reg_mask = ref_2d > (float(ref_2d.min()) + 0.05 * float(np.ptp(ref_2d)))
         reg_mask = binary_dilation(reg_mask, iterations=max(4, 2 * s))
         if int(reg_mask.sum()) < 16:
             reg_mask = np.ones_like(ref_2d, dtype=bool)
         try:
-            dy_fine, dx_fine = measure_shift(mov_2d, ref_2d, reg_mask, max_shift=max(8, 4 * s))
+            dy_fine, dx_fine = measure_shift(mov_2d, ref_2d, reg_mask, max_shift=max_sh)
         except np.linalg.LinAlgError:
             dy_fine = dx_fine = 0.0
-        if not (np.isfinite(dy_fine) and np.isfinite(dx_fine)) or max(abs(dy_fine), abs(dx_fine)) > max(8, 4 * s):
+        if not (np.isfinite(dy_fine) and np.isfinite(dx_fine)) or max(abs(dy_fine), abs(dx_fine)) > max_sh:
             dy_fine = dx_fine = 0.0
     if abs(dy_fine) > 1e-6 or abs(dx_fine) > 1e-6:
         B = np.stack([shift_image(B_raw[c], -dy_fine, -dx_fine) for c in range(B_raw.shape[0])])
@@ -146,29 +224,40 @@ def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 
     }
     for c, name in enumerate(names):
         freq, fr, n = frc_curve(A[c, y0:y1, x0:x1], B[c, y0:y1, x0:x1], oversample=s)
+        noise_3sigma, half_bit = frc_thresholds(n)
         denom_full = 1.0 + fr
         full = np.where(denom_full > 1e-12, 2.0 * fr / np.where(denom_full > 1e-12, denom_full, 1.0), -1.0)
         curves[name] = (fr, full)
         f_half, f_full = crossing(freq, fr, threshold), crossing(freq, full, threshold)
+        f_half_bit = crossing(freq, fr, half_bit)
         summary['channels'][name] = dict(cutoff=float(cut[c]), cutoff_max=float(cut_max[c]),
-                                         f_half=f_half, f_full=f_full,
-                                         f_half_over_cutoff=f_half / cut[c], f_full_over_cutoff=f_full / cut[c])
+                                         f_half=f_half, f_full=f_full, f_half_bit=f_half_bit,
+                                         f_half_over_cutoff=f_half / cut[c], f_full_over_cutoff=f_full / cut[c],
+                                         f_half_bit_over_cutoff=f_half_bit / cut[c])
         extra_cut = f', c(lambda_min)={cut_max[c]:.3f}' if abs(cut_max[c] - cut[c]) > 1e-6 else ''
         log(f'{name}: FRC = {threshold:.3f} at {f_half:.3f} cycles/px ({f_half / cut[c]:.2f} c_eff{extra_cut}) '
             f'for the halves, {f_full:.3f} cycles/px ({f_full / cut[c]:.2f} c_eff) expected for all frames')
 
     with open(out_dir / 'frc.csv', 'w', newline='') as fh:
         wr = csv.writer(fh)
-        wr.writerow(['freq_cycles_per_px', 'n_pixels'] + [f'{nm}_{k}' for nm in names for k in ('frc_halves', 'frc_full')])
+        wr.writerow(
+            ['freq_cycles_per_px', 'n_pixels', 'noise_3sigma', 'half_bit']
+            + [f'{nm}_{k}' for nm in names for k in ('frc_halves', 'frc_full')]
+        )
         for i in range(len(freq)):
-            wr.writerow([f'{freq[i]:.5f}', int(n[i])] + [f'{curves[nm][k][i]:.5f}' for nm in names for k in (0, 1)])
+            wr.writerow(
+                [f'{freq[i]:.5f}', int(n[i]), f'{noise_3sigma[i]:.5f}', f'{half_bit[i]:.5f}']
+                + [f'{curves[nm][k][i]:.5f}' for nm in names for k in (0, 1)]
+            )
     (out_dir / 'frc.json').write_text(json.dumps(summary, indent=1))
     if plot:
-        _plot(out_dir / 'frc.png', freq, curves, cut, names, threshold, cut_max=cut_max, oversample=s)
+        _plot(out_dir / 'frc.png', freq, curves, cut, names, threshold,
+              cut_max=cut_max, oversample=s, half_bit=half_bit, noise_3sigma=noise_3sigma)
     return summary
 
 
-def _plot(path, freq, curves, cut, names, threshold, cut_max=None, oversample: int = 1):
+def _plot(path, freq, curves, cut, names, threshold, cut_max=None, oversample: int = 1,
+          half_bit=None, noise_3sigma=None):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -192,6 +281,10 @@ def _plot(path, freq, curves, cut, names, threshold, cut_max=None, oversample: i
         x_max = 0.5
     ax.axhline(threshold, color='0.5', lw=0.8)
     ax.text(0.005, threshold + 0.02, f'{threshold:.3f}', color='0.4', fontsize=8)
+    if half_bit is not None:
+        ax.plot(freq, half_bit, color='0.45', lw=0.9, ls=':', label='1/2-bit threshold')
+    if noise_3sigma is not None:
+        ax.plot(freq, noise_3sigma, color='0.65', lw=0.8, ls='-.', label='3σ noise')
     ax.set_xlim(0, x_max)
     ax.set_ylim(-0.1, 1.02)
     cutoff_note = ('dotted: c_eff, dash-dot: c(λ_min)' if has_broadband

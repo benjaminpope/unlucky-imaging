@@ -302,8 +302,8 @@ def test_s1_default_bit_identical_to_pr1(camera):
         S = sum((h.abs() ** 2).sum(0) for h in H)
         wbar = dec.W.sum(dim=(-2, -1)) / (N ** 2)
         diag = wbar[:, None, None] * S
-        reg = 1e-3 * (wbar * K)[:, None, None] * (dec.rho ** 4.0)
-        pinv = 1.0 / (diag + reg + 1e-12 * float(diag.max()))
+        reg = (1e-3 * 1500.0 / dec._obj_power)[:, None, None] * (dec.rho ** 4.0)
+        pinv = 1.0 / (diag + reg + 1e-12 * max(float(diag.max()), 1e-30))
 
         def normal_ref(o):
             O_f = torch.fft.fft2(o)
@@ -595,7 +595,7 @@ def test_fit_adr_guard_and_point_mode_recovery():
     dec = PatchMFBD(
         data, np.ones((1, N, N), np.float32), tel, bands=band, j_max=10, border=border,
         oversample=s, object_mode='point', sigma_map=np.full((K, N, N), 0.6, np.float32),
-        r0_mm=45.0, fit_adr=True, device='cpu',
+        r0_mm=45.0, r0_wavelength_nm=sim.reference_wavelength_nm, fit_adr=True, device='cpu',
     )
     assert dec.adr_vec == (0.0, 0.0)
     dec.shifts = estimate_shifts(torch.tensor(data), torch.tensor(data.mean(0)))
