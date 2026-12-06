@@ -162,13 +162,15 @@ def validate_zenith_deg(zenith_deg: float) -> float:
 
 
 def auto_n_wavelengths(lam_nm, throughput, aperture_mm: float | None = None, zenith_deg: float = 0.0,
-                       pressure_hpa: float = 1006.0, temp_c: float = 20.0) -> int:
+                       pressure_hpa: float = 1006.0, temp_c: float = 20.0,
+                       d_over_r0: float | None = None, r0_mm: float | None = None) -> int:
     """Automatic odd quadrature node count M_auto in [1, 31] preventing Airy ringing and ADR beading.
 
     Node count is set by the stricter of two Nyquist-like overlap criteria:
-      1. Radial diffraction-ring filling: across the inner N_rings ~ 7 Airy rings, chromatic radial
-         stretch spans N_rings * (Delta_lambda / lambda_mean) * (lambda / D). Keeping inter-node
-         spacing <= 0.5 * (lambda / D) requires M >= ceil(2 * 7.25 * frac_bw) + 1 = ceil(14.5 * frac_bw) + 1,
+      1. Radial diffraction-ring / speckle-halo filling: across the inner N_rings = max(7.25, 0.55 * D/r0)
+         rings (7.25 Airy rings at mild seeing, scaling linearly with D/r0 when D/r0 > 13), chromatic
+         radial stretch spans N_rings * (Delta_lambda / lambda_mean) * (lambda / D). Keeping inter-node
+         spacing <= 0.5 * (lambda / D) requires M >= ceil(2 * N_rings * frac_bw) + 1,
          with effective bandwidth max(FWHM, 3.0 * sigma_lambda) (since a top-hat has width sqrt(12)*sigma
          ~ 3.46*sigma while skewed silicon-tail passbands under-report peak-relative FWHM). Narrowband
          emission filters (frac_bw < 0.03, where chromatic smearing starts beyond the >30th Airy ring)
@@ -181,6 +183,16 @@ def auto_n_wavelengths(lam_nm, throughput, aperture_mm: float | None = None, zen
          adjacent spectral PSFs within <= 0.5 * (lambda_min / D). Clamped at M_max = 31 with a warning.
     """
     z_deg = validate_zenith_deg(zenith_deg)
+    dr0_val = None
+    if d_over_r0 is not None:
+        dr0_val = float(d_over_r0)
+        if not math.isfinite(dr0_val) or dr0_val <= 0.0:
+            raise ValueError(f'd_over_r0 must be finite and > 0, got {d_over_r0!r}')
+    r0_500_val = None
+    if r0_mm is not None:
+        r0_500_val = float(r0_mm)
+        if not math.isfinite(r0_500_val) or r0_500_val <= 0.0:
+            raise ValueError(f'r0_mm must be finite and > 0, got {r0_mm!r}')
     lam = np.asarray(lam_nm, dtype=np.float64).ravel()
     w_raw = np.maximum(np.asarray(throughput, dtype=np.float64).ravel(), 0.0)
     if lam.size <= 1:
@@ -201,12 +213,18 @@ def auto_n_wavelengths(lam_nm, throughput, aperture_mm: float | None = None, zen
     bw_eff = max(fwhm_hm, 3.0 * std_lam)
     frac_bw = bw_eff / lam_mean
 
-    m_bw = 1 if frac_bw < 0.03 else int(math.ceil(14.5 * frac_bw)) + 1
+    cdf = np.cumsum(pmf)
+    lam_lo = float(lam[np.searchsorted(cdf, 0.02)])
+    if dr0_val is None and r0_500_val is not None:
+        d_mm = float(aperture_mm) if aperture_mm is not None else 200.0
+        r0_blue_mm = r0_500_val * ((lam_lo / 500.0) ** 1.2)
+        dr0_val = d_mm / r0_blue_mm
+
+    n_rings = max(7.25, 0.55 * dr0_val) if (dr0_val is not None and dr0_val > 13.0) else 7.25
+    m_bw = 1 if frac_bw < 0.03 else int(math.ceil(2.0 * n_rings * frac_bw)) + 1
 
     m_adr = 1
     if z_deg > 0.0:
-        cdf = np.cumsum(pmf)
-        lam_lo = float(lam[np.searchsorted(cdf, 0.02)])
         lam_hi = float(lam[min(np.searchsorted(cdf, 0.98), lam.size - 1)])
         dn = abs(ciddor_refractivity(lam_lo, pressure_hpa, temp_c)
                  - ciddor_refractivity(lam_hi, pressure_hpa, temp_c))
@@ -266,14 +284,24 @@ class SpectralBand:
     def from_throughput(cls, lam_nm, throughput, n_wavelengths: int | str = 'auto',
                         aperture_mm: float | None = None, zenith_deg: float = 0.0,
                         pressure_hpa: float = 1006.0, temp_c: float = 20.0,
-                        name: str = 'custom') -> 'SpectralBand':
+                        name: str = 'custom', d_over_r0: float | None = None,
+                        r0_mm: float | None = None) -> 'SpectralBand':
         """Compress a continuous spectral response curve into M Stieltjes wavenumber nodes."""
+        if d_over_r0 is not None:
+            dr0 = float(d_over_r0)
+            if not math.isfinite(dr0) or dr0 <= 0.0:
+                raise ValueError(f'd_over_r0 must be finite and > 0, got {d_over_r0!r}')
+        if r0_mm is not None:
+            r0_v = float(r0_mm)
+            if not math.isfinite(r0_v) or r0_v <= 0.0:
+                raise ValueError(f'r0_mm must be finite and > 0, got {r0_mm!r}')
         if isinstance(n_wavelengths, str):
             if n_wavelengths.strip().lower() != 'auto':
                 n_nodes = int(n_wavelengths)
             else:
                 n_nodes = auto_n_wavelengths(lam_nm, throughput, aperture_mm=aperture_mm,
-                                             zenith_deg=zenith_deg, pressure_hpa=pressure_hpa, temp_c=temp_c)
+                                             zenith_deg=zenith_deg, pressure_hpa=pressure_hpa,
+                                             temp_c=temp_c, d_over_r0=d_over_r0, r0_mm=r0_mm)
         else:
             n_nodes = int(n_wavelengths)
         lams, wts = stieltjes_wavenumber_quadrature(lam_nm, throughput, n_nodes)
@@ -284,7 +312,8 @@ class SpectralBand:
     def from_file(cls, path, n_wavelengths: int | str = 'auto', sed: str | float | None = None,
                   aperture_mm: float | None = None, zenith_deg: float = 0.0,
                   pressure_hpa: float = 1006.0, temp_c: float = 20.0,
-                  name: str | None = None) -> 'SpectralBand':
+                  name: str | None = None, d_over_r0: float | None = None,
+                  r0_mm: float | None = None) -> 'SpectralBand':
         """Load a two-column (wavelength_nm, throughput) ASCII or CSV curve."""
         p = pathlib.Path(path)
         rows = []
@@ -309,7 +338,7 @@ class SpectralBand:
             thr = thr * blackbody_photon_sed(lam, sed)
         return cls.from_throughput(lam, thr, n_wavelengths=n_wavelengths, aperture_mm=aperture_mm,
                                    zenith_deg=zenith_deg, pressure_hpa=pressure_hpa, temp_c=temp_c,
-                                   name=name or p.stem)
+                                   name=name or p.stem, d_over_r0=d_over_r0, r0_mm=r0_mm)
 
     @property
     def effective_wavelength_nm(self) -> float:
@@ -336,6 +365,33 @@ def adr_shifts_arcsec(band: SpectralBand, zenith_deg: float, pressure_hpa: float
     n_q = ciddor_refractivity(band.wavelengths_nm, pressure_hpa=pressure_hpa, temp_c=temp_c)
     n_bar = float(np.sum(np.asarray(band.weights, dtype=np.float64) * n_q))
     return (n_q - n_bar) * math.tan(math.radians(z_deg)) / ARCSEC
+
+
+def chromatic_beam_shear_mm(band: SpectralBand, zenith_deg: float, layer_height_km: float = 10.0,
+                            scale_height_km: float = 8.4, pressure_hpa: float = 1006.0,
+                            temp_c: float = 20.0) -> float:
+    """Transverse chromatic beam shear (mm) at altitude `layer_height_km` across a SpectralBand.
+
+    Evaluates Wallner (1977, J. Opt. Soc. Am. 67, 407) / Devaney et al. (2008, Appl. Opt. 47, 1072)
+    exponential-atmosphere refractive path separation:
+        Delta_x_shear = Delta_n_{0.02-0.98} * H_mm * (1 - exp(-h / H)) * tan(z) * sec(z).
+    """
+    z_deg = validate_zenith_deg(zenith_deg)
+    h_km = float(layer_height_km)
+    H_km = float(scale_height_km)
+    if not math.isfinite(h_km) or h_km < 0.0:
+        raise ValueError(f'layer_height_km must be finite and >= 0, got {layer_height_km!r}')
+    if not math.isfinite(H_km) or H_km <= 0.0:
+        raise ValueError(f'scale_height_km must be finite and > 0, got {scale_height_km!r}')
+    n_q = np.atleast_1d(ciddor_refractivity(band.wavelengths_nm, pressure_hpa=pressure_hpa, temp_c=temp_c))
+    if n_q.size <= 1 or z_deg == 0.0 or h_km == 0.0:
+        return 0.0
+    cdf = np.cumsum(np.asarray(band.weights, dtype=np.float64))
+    i_lo = int(np.searchsorted(cdf, 0.02))
+    i_hi = min(int(np.searchsorted(cdf, 0.98)), n_q.size - 1)
+    dn = abs(float(n_q[i_lo]) - float(n_q[i_hi]))
+    z_rad = math.radians(z_deg)
+    return float(dn * (H_km * 1e6) * (-math.expm1(-h_km / H_km)) * math.tan(z_rad) / math.cos(z_rad))
 
 
 def imx183_mono_qe(lam_nm, include_ar_window: bool = True) -> np.ndarray:
@@ -464,7 +520,9 @@ PRESET_NAMES = ('bayer_starvis', *MONO_FILTER_SPECS.keys(), 'ir685')
 def preset_bands(name: str, n_wavelengths: int | str = 'auto', sed: str | float = 'solar',
                  aperture_mm: float | None = None, zenith_deg: float = 0.0,
                  pressure_hpa: float = 1006.0, temp_c: float = 20.0,
-                 include_lens: bool = False) -> SpectralBand | tuple[SpectralBand, SpectralBand, SpectralBand]:
+                 include_lens: bool = False,
+                 d_over_r0: float | None = None,
+                 r0_mm: float | None = None) -> SpectralBand | tuple[SpectralBand, SpectralBand, SpectralBand]:
     """Return built-in broadband/narrowband SpectralBand(s).
 
     'bayer_starvis' returns a 3-tuple (band_R, band_G, band_B) for colour Bayer cameras.
@@ -483,7 +541,7 @@ def preset_bands(name: str, n_wavelengths: int | str = 'auto', sed: str | float 
             SpectralBand.from_throughput(lam, ch * lens * src, n_wavelengths=n_wavelengths,
                                          aperture_mm=aperture_mm, zenith_deg=zenith_deg,
                                          pressure_hpa=pressure_hpa, temp_c=temp_c,
-                                         name=f'bayer_starvis_{lbl}')
+                                         name=f'bayer_starvis_{lbl}', d_over_r0=d_over_r0, r0_mm=r0_mm)
             for lbl, ch in (('R', r_c), ('G', g_c), ('B', b_c))
         )
 
@@ -493,13 +551,15 @@ def preset_bands(name: str, n_wavelengths: int | str = 'auto', sed: str | float 
         filt = _top_hat(lam, l_on, l_off, peak=peak, edge=edge)
         return SpectralBand.from_throughput(lam, filt * qe, n_wavelengths=n_wavelengths,
                                             aperture_mm=aperture_mm, zenith_deg=zenith_deg,
-                                            pressure_hpa=pressure_hpa, temp_c=temp_c, name=canonical)
+                                            pressure_hpa=pressure_hpa, temp_c=temp_c,
+                                            name=canonical, d_over_r0=d_over_r0, r0_mm=r0_mm)
     if canonical == 'ir685':
         filt = 0.96 * 0.5 * (1.0 + np.tanh((lam - 685.0) / 4.0))
         filt = np.where(filt < 1e-4 * 0.96, 0.0, filt)
         return SpectralBand.from_throughput(lam, filt * qe, n_wavelengths=n_wavelengths,
                                             aperture_mm=aperture_mm, zenith_deg=zenith_deg,
-                                            pressure_hpa=pressure_hpa, temp_c=temp_c, name='ir685')
+                                            pressure_hpa=pressure_hpa, temp_c=temp_c,
+                                            name='ir685', d_over_r0=d_over_r0, r0_mm=r0_mm)
 
     raise ValueError(f'unknown bandpass preset {name!r}; valid presets are { list(PRESET_NAMES) }')
 
@@ -527,9 +587,19 @@ def normalize_bands(wavelengths_nm=None, bands=None, n_channels: int | None = No
 def resolve_bandpass(bandpass=None, wavelengths_nm=None, camera: str = 'bayer',
                      n_wavelengths: int | str = 'auto', sed: str | float = 'solar',
                      aperture_mm: float | None = None, zenith_deg: float = 0.0,
-                     pressure_hpa: float = 1006.0, temp_c: float = 20.0) -> tuple[SpectralBand, ...]:
+                     pressure_hpa: float = 1006.0, temp_c: float = 20.0,
+                     d_over_r0: float | None = None,
+                     r0_mm: float | None = None) -> tuple[SpectralBand, ...]:
     """Resolve user-supplied bandpass / wavelengths_nm options into a tuple of C SpectralBand(s)."""
     z_deg = validate_zenith_deg(zenith_deg)
+    if d_over_r0 is not None:
+        dr0 = float(d_over_r0)
+        if not math.isfinite(dr0) or dr0 <= 0.0:
+            raise ValueError(f'd_over_r0 must be finite and > 0, got {d_over_r0!r}')
+    if r0_mm is not None:
+        r0_v = float(r0_mm)
+        if not math.isfinite(r0_v) or r0_v <= 0.0:
+            raise ValueError(f'r0_mm must be finite and > 0, got {r0_mm!r}')
     n_ch = 3 if camera == 'bayer' else 1
     if bandpass is not None and wavelengths_nm is not None:
         raise ValueError('give either wavelengths_nm or bandpass, not both')
@@ -555,13 +625,15 @@ def resolve_bandpass(bandpass=None, wavelengths_nm=None, camera: str = 'bayer',
             key = bp_str.strip().lower()
             if key in PRESET_NAMES or key in _PRESET_ALIASES:
                 res = preset_bands(key, n_wavelengths=n_wavelengths, sed=sed, aperture_mm=aperture_mm,
-                                   zenith_deg=z_deg, pressure_hpa=pressure_hpa, temp_c=temp_c)
+                                   zenith_deg=z_deg, pressure_hpa=pressure_hpa, temp_c=temp_c,
+                                   d_over_r0=d_over_r0, r0_mm=r0_mm)
                 return res if isinstance(res, tuple) else (res,)
             p = pathlib.Path(bp_str)
             if p.is_file():
                 return (SpectralBand.from_file(p, n_wavelengths=n_wavelengths, sed=sed,
                                                aperture_mm=aperture_mm, zenith_deg=z_deg,
-                                               pressure_hpa=pressure_hpa, temp_c=temp_c),)
+                                               pressure_hpa=pressure_hpa, temp_c=temp_c,
+                                               d_over_r0=d_over_r0, r0_mm=r0_mm),)
             raise ValueError(f'unknown bandpass preset or missing file: {spec!r}')
         raise TypeError(f'bandpass must be a SpectralBand, preset/file path, or sequence thereof, '
                         f'got {type(spec).__name__}')

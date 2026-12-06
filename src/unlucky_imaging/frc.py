@@ -230,10 +230,40 @@ def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 
         curves[name] = (fr, full)
         f_half, f_full = crossing(freq, fr, threshold), crossing(freq, full, threshold)
         f_half_bit = crossing(freq, fr, half_bit)
-        summary['channels'][name] = dict(cutoff=float(cut[c]), cutoff_max=float(cut_max[c]),
-                                         f_half=f_half, f_full=f_full, f_half_bit=f_half_bit,
-                                         f_half_over_cutoff=f_half / cut[c], f_full_over_cutoff=f_full / cut[c],
-                                         f_half_bit_over_cutoff=f_half_bit / cut[c])
+        ch_entry = dict(cutoff=float(cut[c]), cutoff_max=float(cut_max[c]),
+                        f_half=f_half, f_full=f_full, f_half_bit=f_half_bit,
+                        f_half_over_cutoff=f_half / cut[c], f_full_over_cutoff=f_full / cut[c],
+                        f_half_bit_over_cutoff=f_half_bit / cut[c])
+        if s > 1 and float(cut_max[c]) > 1.05:
+            c_sm = np.convolve(np.pad(fr, 1, mode='edge'), np.ones(3) / 3.0, mode='valid')
+            c_lim = float(cut_max[c])
+            sel_post = (freq >= 1.05) & (freq <= min(math.sqrt(2.0), c_lim))
+            ch_entry['frc_post_null_max'] = float(np.max(c_sm[sel_post])) if np.any(sel_post) else float('nan')
+            # First contiguous post-null passband lobe above half_bit (starting within the secondary lobe <= 1.25),
+            # then take its FIRST downward crossing below half_bit after the lobe peak (immune to cut_max spikes)
+            sel_lobe_start = np.nonzero((freq > 1.05) & (freq <= min(1.25, c_lim)) & (c_sm >= half_bit))[0]
+            if sel_lobe_start.size == 0:
+                ch_entry['f_diagonal_half_bit'] = float('nan')
+            else:
+                i0 = int(sel_lobe_start[0])
+                i_end = i0
+                while i_end + 1 < len(freq) and freq[i_end + 1] <= c_lim and c_sm[i_end + 1] >= half_bit[i_end + 1]:
+                    i_end += 1
+                i_pk = i0 + int(np.argmax(c_sm[i0:i_end + 1]))
+                below_after = np.nonzero(c_sm[i_pk + 1:] < half_bit[i_pk + 1:])[0]
+                if below_after.size == 0:
+                    f_diag = min(float(freq[i_end]), c_lim)
+                else:
+                    j = i_pk + 1 + int(below_after[0])
+                    d0 = float(c_sm[j - 1] - half_bit[j - 1])
+                    d1 = float(c_sm[j] - half_bit[j])
+                    if np.isfinite(d0) and np.isfinite(d1) and abs(d0 - d1) >= 1e-30:
+                        f_diag = float(freq[j - 1] + d0 / (d0 - d1) * (freq[j] - freq[j - 1]))
+                    else:
+                        f_diag = float(freq[j - 1])
+                    f_diag = min(f_diag, c_lim)
+                ch_entry['f_diagonal_half_bit'] = f_diag
+        summary['channels'][name] = ch_entry
         extra_cut = f', c(lambda_min)={cut_max[c]:.3f}' if abs(cut_max[c] - cut[c]) > 1e-6 else ''
         log(f'{name}: FRC = {threshold:.3f} at {f_half:.3f} cycles/px ({f_half / cut[c]:.2f} c_eff{extra_cut}) '
             f'for the halves, {f_full:.3f} cycles/px ({f_full / cut[c]:.2f} c_eff) expected for all frames')
@@ -251,13 +281,15 @@ def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 
             )
     (out_dir / 'frc.json').write_text(json.dumps(summary, indent=1))
     if plot:
+        diag_crossings = {nm: summary['channels'][nm].get('f_diagonal_half_bit', float('nan')) for nm in names}
         _plot(out_dir / 'frc.png', freq, curves, cut, names, threshold,
-              cut_max=cut_max, oversample=s, half_bit=half_bit, noise_3sigma=noise_3sigma)
+              cut_max=cut_max, oversample=s, half_bit=half_bit, noise_3sigma=noise_3sigma,
+              diag_crossings=diag_crossings)
     return summary
 
 
 def _plot(path, freq, curves, cut, names, threshold, cut_max=None, oversample: int = 1,
-          half_bit=None, noise_3sigma=None):
+          half_bit=None, noise_3sigma=None, diag_crossings=None):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -276,6 +308,14 @@ def _plot(path, freq, curves, cut, names, threshold, cut_max=None, oversample: i
     if oversample > 1:
         ax.axvline(0.5, color='0.55', lw=0.9, ls='--', label='native Nyquist (0.5 cyc/px)')
         c_hi = float(np.max(cut_max)) if cut_max is not None else float(np.max(cut))
+        if c_hi > 1.0:
+            ax.axvline(1.0, color='0.65', lw=0.8, ls=':', label='boxcar null (1.0 cyc/px)')
+        if diag_crossings is not None:
+            for nm in names:
+                fd = float(diag_crossings.get(nm, float('nan')))
+                if math.isfinite(fd):
+                    ax.axvline(fd, color=colors.get(nm, 'tab:purple'), lw=0.9, ls=(0, (3, 1, 1, 1)),
+                               alpha=0.85, label=f'{nm}: post-null 1/2-bit ({fd:.2f} cyc/px)')
         x_max = min(0.5 * oversample, max(0.55, 1.15 * c_hi))
     else:
         x_max = 0.5

@@ -184,8 +184,15 @@ frame_k(x) = Σ_c  M_c(x) · [ object_c ⊛ PSF_k,c ⊛ shift(d_k) ](x)  +  nois
   filters (`--bandpass`), each channel's filter × detector × source throughput is compressed via
   Stieltjes–Golub–Welsch quadrature in wavenumber ($\sigma = 1/\lambda$) into $M$ sub-wavelengths
   whose diffraction PSFs (including intra-band Ciddor atmospheric differential refraction) are
-  summed incoherently before a single forward FFT, adding zero cost to the object step. The
-  wavefront is a physical path difference, so all channels and sub-wavelengths share it with phase
+  summed incoherently before a single forward FFT, adding zero cost to the object step. Passing
+  `--pupil-mode mft` (the default in `huntsman`, or `auto`) decouples pupil sampling from the patch
+  size $N$ and wavelength $\lambda_q$ via a separable Matrix Fourier Transform (Soummer et al. 2007)
+  on a fixed $N_{\mathrm{pup}} \times N_{\mathrm{pup}}$ unit-disk grid (`--n-pupil 64`). Optional
+  primary axial chromatic defocus (`--chromatic-defocus`, `--fit-chromatic-defocus`), folded quadratic
+  secondary spectrum (`--secondary-defocus`, `--fit-secondary-defocus`), isotropic detector
+  charge-diffusion / finite-exposure MTF (`--diffusion-sigma`), and Green-referenced Bayer dispersion
+  co-registration (`--coregister-bayer`) are supported directly in the forward OTF. The wavefront is
+  a physical path difference, so all channels and sub-wavelengths share it with phase
   $\propto 1/\lambda$. This coupling lets the well-sampled green channel help constrain red and blue.
 * `d_k` is a per-frame sub-pixel image shift (the residual from the integer alignment, plus
   seeing-induced image motion). It replaces the Zernike tip/tilt terms. The average shift over all
@@ -201,18 +208,21 @@ points) is ≈ 1 when the model explains the data down to the noise.
 
 The fit alternates between two steps, 14 times by default (`--outer`):
 
-* **Object step.** With the PSFs fixed, finding the objects is a linear least-squares problem. It
-  is solved with **preconditioned conjugate gradients**, an iterative method for large linear
-  systems that never forms the full matrix: each iteration needs only a few FFT convolutions. A
-  weak **Tikhonov regularisation** (a penalty on the object's power that grows as
-  (frequency / cutoff)⁴) stops noise from being amplified at frequencies near and beyond the
-  telescope's diffraction limit, where the data carry no information. It barely affects lower
-  frequencies.
+* **Object step.** With the PSFs fixed, finding the objects is a linear least-squares problem (solved
+  with **preconditioned conjugate gradients** in `unconstrained` mode, or Fourier-preconditioned
+  non-negative ADMM with open-boundary Neumann Huber total variation in `positive` mode). Each
+  iteration needs only a few FFT convolutions. An empirical-signal Bayesian **Tikhonov
+  regularization** growing as $(\text{frequency} / \text{cutoff})^4$ stops noise from being amplified
+  near and beyond the diffraction limit.
 * **Wavefront step.** With the objects fixed, every frame's Zernike coefficients and shift are
-  improved by a few dozen steps of the **Adam** gradient optimiser. Gradients come from automatic
-  differentiation through the PSF computation in PyTorch. A small penalty on the coefficients
-  resolves the sign ambiguity of the even aberrations: a PSF with defocus +a looks almost like one
-  with −a.
+  improved by **Adam** gradient steps through the differentiable PSF model (with a tiny deterministic
+  symmetry-breaking seed at exact zero phase so even Zernike modes never stall on centrosymmetric
+  pupils). Passing `--marginal` (default in `huntsman`) includes a two-pass chunked $B \times B$
+  Brillouin-zone alias Gram Szegő marginal log-determinant $\frac{1}{2}\log\det(A^\top W A + R)$
+  across sub-pixel and Bayer aliases (Blanco & Mugnier 2011; Asensio Ramos 2026), preventing static
+  lens aberrations from collapsing into the object at low $D/r_0$. Passing `--r0-mm auto` (default in
+  `huntsman`) updates the 500 nm Fried parameter in-place via Schur-complement debiased dynamic
+  Zernike variances.
 * The first 3 outer iterations fit only the shifts. Registration comes first; otherwise the blurry
   starting object lets the wavefronts absorb image motion and the fit stalls.
 * The object starts from the plain average of the frames (missing color pixels filled in), not
@@ -257,7 +267,9 @@ correlation** (FRC) measures, at each spatial frequency (scale), how well the tw
 real detail, near 0 where noise dominates. Alongside the conventional 1/7 threshold and full-dataset
 2·FRC/(1+FRC) curve, `frc.csv`, `frc.json`, and `frc.png` report the 2-D Hann-corrected
 (`ENBW = 2.25`) $3\sigma$ white-noise envelope (`noise_3sigma`) and the van Heel & Schatz (2005)
-half-bit threshold (`half_bit`, `f_half_bit`), with each channel's diffraction cutoff marked.
+half-bit threshold (`half_bit`, `f_half_bit`), with each channel's diffraction cutoff marked. When
+super-resolving past the $1.0\,\mathrm{cycles/px}$ detector boxcar MTF null ($s > 1$, $c(\lambda_{\min}) > 1.05$),
+`frc.json` also records `frc_post_null_max` and `f_diagonal_half_bit` across the post-null passband.
 
 ---
 
@@ -289,19 +301,27 @@ half-bit threshold (`half_bit`, `f_half_bit`), with each channel's diffraction c
 | `--patch`, `--stride` | 64, 32 | keep stride ≈ patch / 2. Must be even for color cameras. |
 | `--mu` | 1e-3 | larger = smoother, less noise near the resolution limit |
 | `--bandpass` | `bayer_starvis` (colour) / off (mono) | broadband filter preset (`bayer_starvis`, `sloan_g`, `sloan_r`, `sloan_i`, `zwo_b`, `zwo_g`, `zwo_r`, `luminance`, `halpha`, `sii`, `ir685`) or two-column throughput CSV |
-| `--n-wavelengths` | `auto` | Stieltjes quadrature nodes $M$ per channel (`auto` chooses 1 for narrowband, 5–9 for broadband at zenith, escalating up to 31 under strong atmospheric dispersion) |
+| `--n-wavelengths` | `auto` | Stieltjes quadrature nodes $M$ per channel (`auto` chooses 1 for narrowband, 5–9 for broadband at zenith, scaling up with $D/r_0 > 13$ and atmospheric dispersion up to 31) |
 | `--sed` | `solar` | source photon spectrum (`solar`, `antares`, `achernar`, `vega`, `flat`, or Kelvin temperature) |
-| `--adr` | `auto` | intra-band atmospheric dispersion (`auto`, `geometry`, or `off`) |
+| `--adr` | `auto` | intra-band atmospheric dispersion (`auto`, `geometry`, or `off`); logs a chromatic beam-shear warning when $z_{\mathrm{eff}} \ge 45^\circ$ exceeds $r_0$ |
 | `--zenith-angle`, `--dispersion-angle` | `0`, `0` | zenith distance $z$ ($0 \le z < 89^\circ$) and detector dispersion angle (deg) for geometric ADR |
 | `--pressure`, `--temperature` | `1006`, `20` | ambient dry-air pressure (hPa) and temperature (°C) for Ciddor (1996) refractivity |
 | `--wavelengths` | off (colour) / `550` (mono) | explicit monochromatic wavelength(s) in nm (`R,G,B` or single mono value; mutually exclusive with `--bandpass`) |
 | `--oversample` | `1` (`auto` in `huntsman`) | sub-pixel super-resolution factor $s$ (`auto` chooses minimal $s \ge 1$ keeping $c(\lambda_{\min}) / s < 0.48$) |
-| `--object-mode` | `unconstrained` (`positive` in `huntsman`) | `unconstrained` PCG, `positive` Fourier-preconditioned ADMM ($z \ge 0$), or `point` ($s^2 F_{\mathrm{init}}$ impulse for stellar PSF, $r_0$, and `--fit-adr` calibration) |
-| `--r0-mm` | off | Fried parameter $r_0$ at 500 nm (mm), scaled to each band's reference wavelength as $(\lambda_{\mathrm{ref}} / 500\,\mathrm{nm})^{6/5}$, activating Cholesky-whitened Noll (1976) static + dynamic wavefront priors (`--lam-static`, `--lam-temporal`) |
+| `--pupil-mode`, `--n-pupil` | `fft`, `64` (`mft` in `huntsman`) | pupil propagation mode (`fft`, `mft` Soummer et al. 2007 separable MFT, or `auto`) and unit-disk grid size ($\ge 16$) |
+| `--object-mode` | `unconstrained` (`positive` in `huntsman`) | `unconstrained` PCG, `positive` Fourier-preconditioned ADMM ($z \ge 0$), or `point` ($s^2 F_{\mathrm{init}}$ impulse for stellar PSF, $r_0$, `--fit-adr`, and `--fit-chromatic-defocus` calibration) |
+| `--marginal` / `--no-marginal` | off (`--marginal` in `huntsman`) | include Brillouin-folded Szegő marginal log-determinant in the wavefront step (disabled automatically in `point` mode) |
+| `--r0-mm` | off (`auto` in `huntsman`) | Fried parameter $r_0$ at 500 nm in mm (`auto`, positive float, or `none`), scaled as $(\lambda_{\mathrm{ref}} / 500\,\mathrm{nm})^{6/5}$, activating Cholesky-whitened Noll (1976) static + dynamic wavefront priors (`--lam-static`, `--lam-temporal`) |
 | `--fit-photometry` | off | per-frame throughput $\alpha_k$ ($\langle\alpha\rangle = 1$) and sky offset $b_k$ via centred `float64` WLS |
 | `--floor-dn` | off | sky-subtracted floor threshold activating the left-censored Tobit negative log-likelihood |
 | `--target-cutoff-max` | off | optional upper spatial-frequency cap (cycles per native pixel) on the ideal target OTF |
-| `--block-size` | `1` (`25` in `huntsman`) | contiguous frame block size for speckle-decorrelated even/odd FRC splits |
+| `--pad-target-border` / `--no-pad-target-border` | off (`--pad-target-border` in `huntsman`) | reflect-pad the interior object across `--border` before applying the ideal `target_otf` filter |
+| `--tv-weight` | `0` | isotropic open-boundary (Neumann) Huber total-variation weight in `positive` ADMM mode |
+| `--chromatic-defocus`, `--fit-chromatic-defocus` | `0`, off | primary axial chromatic defocus $Z_4$ coefficient $c_{\mathrm{chr}}(1 - \lambda_{\mathrm{ref}}/\lambda)$ in radians, and joint point-mode calibration flag |
+| `--secondary-defocus`, `--fit-secondary-defocus` | `0`, off | folded quadratic secondary-spectrum $Z_4$ coefficient $c_{\mathrm{sec}}(1 - \lambda_{\mathrm{ref}}/\lambda)^2$ in radians, and joint point-mode calibration flag ($M \ge 3$) |
+| `--diffusion-sigma` | `0` | detector charge-diffusion / finite-exposure Gaussian MTF standard deviation in native pixels (scalar or comma-separated per channel) |
+| `--coregister-bayer` | off | reference all Bayer R/G/B dispersion shifts to Green $\bar{n}_G$ so channel objects remain co-registered during deconvolution |
+| `--block-size` | `1` (`auto` in `huntsman`) | contiguous frame block size (`auto` sizes $\sim 0.10\,\mathrm{s}$ from frame timestamps, clamped to $\le N_{\mathrm{frames}}/2$) for speckle-decorrelated even/odd FRC splits |
 | `--preset` | off (`huntsman-200mm` in `huntsman`) | Huntsman Canon telephoto + ASI183MM presets (`huntsman-400mm`, `huntsman-200mm`, `huntsman-70mm`) |
 | `--target-aperture` | your aperture | see "The output image" |
 | `--no-align-channels` | off | keep the color channels as fitted (no dispersion correction) |
@@ -326,16 +346,18 @@ unlucky-imaging huntsman Daytime_Antares_200mm.zip \
     -o work/antares_200mm \
     --preset huntsman-200mm --run-prefix Antares_small_200mm_3ms \
     --crop-size 40 --target-mode star --sed antares \
-    --object-mode positive --r0-mm 32 --fit-photometry --frc
+    --object-mode positive --r0-mm auto --fit-photometry --frc
 ```
 
 SharpCap `FILTER` headers are mapped automatically via `FILTER_MAP` to broadband Stieltjes passbands
 (`sloan_r`, `sloan_g`, `sloan_i`, `zwo_g`, `halpha`, `sii`, `luminance`), saturation masks remain
-undilated (`--sat-dilate 0`) for anti-blooming Sony IMX183 sensors, and `--frc` uses 25-frame
-block-interleaved halves (`--block-size 25`) to avoid sub-10 ms atmospheric speckle correlation
-inflation, reporting spatial frequencies in cycles per native pixel. For pure stellar wavefront,
-Fried $r_0$, and intra-band atmospheric dispersion calibration, pass `--object-mode point` (with
-optional `--fit-adr`).
+undilated (`--sat-dilate 0`) for anti-blooming Sony IMX183 sensors, `--pupil-mode mft`,
+`--marginal`, `--r0-mm auto`, and `--pad-target-border` are enabled by default, and `--frc` uses
+cadence-aware block-interleaved halves (`--block-size auto`, $\sim 0.10\,\mathrm{s}$ per block) to
+avoid sub-10 ms atmospheric speckle correlation inflation, reporting spatial frequencies in cycles per
+native pixel alongside post-boxcar-null recovery metrics. For pure stellar wavefront, Fried $r_0$,
+refractive chromatic defocus, and intra-band atmospheric dispersion calibration, pass
+`--object-mode point` (with optional `--fit-adr` and `--fit-chromatic-defocus`).
 
 ## Run time
 

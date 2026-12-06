@@ -7,7 +7,7 @@ makes test videos with known truth.
 """
 __version__ = '0.1.0'
 
-from .bandpass import SpectralBand, preset_bands
+from .bandpass import SpectralBand, chromatic_beam_shear_mm, preset_bands
 from .optics import Telescope, fit_r0_from_modes, noll_cholesky, noll_covariance
 from .prep import prepare
 from .deconvolve import deconvolve
@@ -19,6 +19,7 @@ from .solver import PatchMFBD
 __all__ = [
     'SpectralBand',
     'Telescope',
+    'chromatic_beam_shear_mm',
     'compare_halves',
     'deconvolve',
     'export_centered',

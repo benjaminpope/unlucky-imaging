@@ -56,13 +56,67 @@ def _oversample(text):
 
 
 def _block_size(text):
+    t = text.strip().lower()
+    if t == 'auto':
+        return 'auto'
     try:
-        b = int(text)
+        b = int(t)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError('--block-size must be an integer >= 1') from exc
+        raise argparse.ArgumentTypeError('--block-size must be "auto" or an integer >= 1') from exc
     if b < 1:
         raise argparse.ArgumentTypeError('--block-size must be >= 1')
     return b
+
+
+def _n_pupil(text):
+    try:
+        n = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError('--n-pupil must be an integer >= 16') from exc
+    if n < 16:
+        raise argparse.ArgumentTypeError('--n-pupil must be >= 16')
+    return n
+
+
+def _r0_mm(text):
+    t = text.strip().lower()
+    if t == 'auto':
+        return 'auto'
+    if t in ('none', 'off'):
+        return None
+    try:
+        v = float(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError('--r0-mm must be "auto", "none", or a positive float') from exc
+    if not math.isfinite(v) or v <= 0.0:
+        raise argparse.ArgumentTypeError(f'--r0-mm must be finite and > 0 mm, got {v}')
+    return v
+
+
+def _finite_float(text):
+    try:
+        v = float(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'expected finite float, got {text!r}') from exc
+    if not math.isfinite(v):
+        raise argparse.ArgumentTypeError(f'expected finite float, got {v}')
+    return v
+
+
+def _diffusion_sigma(text):
+    parts = [tok for tok in text.replace(' ', '').split(',') if tok]
+    if not parts:
+        raise argparse.ArgumentTypeError('--diffusion-sigma requires one or more non-negative floats')
+    vals = []
+    for tok in parts:
+        try:
+            v = float(tok)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f'invalid --diffusion-sigma value {tok!r}') from exc
+        if not math.isfinite(v) or v < 0.0:
+            raise argparse.ArgumentTypeError(f'--diffusion-sigma must be finite and >= 0, got {v}')
+        vals.append(v)
+    return vals[0] if len(vals) == 1 else tuple(vals)
 
 
 def _sed(text):
@@ -184,11 +238,20 @@ def _add_deconv_args(p, huntsman_defaults: bool = False):
                    help='ambient air temperature in C for Ciddor refractivity (default: 20)')
     g.add_argument('--oversample', type=_oversample, default='auto' if huntsman_defaults else 1,
                    help='sub-pixel super-resolution factor s: auto or integer >= 1')
+    g.add_argument('--pupil-mode', choices=['fft', 'mft', 'auto'],
+                   default='mft' if huntsman_defaults else 'fft',
+                   help='pupil-to-focal propagation operator: fft, mft (Soummer 2007), or auto')
+    g.add_argument('--n-pupil', type=_n_pupil, default=64,
+                   help='unit-disk pupil grid size (>= 16) when --pupil-mode mft/auto is active (default: 64)')
     g.add_argument('--object-mode', choices=['unconstrained', 'positive', 'point'],
                    default='positive' if huntsman_defaults else 'unconstrained',
                    help='object solver mode: unconstrained PCG, positive ADMM, or frozen point source')
-    g.add_argument('--r0-mm', type=float,
-                   help='Fried parameter r0 at 500 nm in mm activating Cholesky-whitened Noll static+dynamic wavefront prior')
+    g.add_argument('--marginal', action=argparse.BooleanOptionalAction,
+                   default=True if huntsman_defaults else False,
+                   help='include Brillouin-folded Szego marginal log-determinant in wavefront step')
+    g.add_argument('--r0-mm', type=_r0_mm, default='auto' if huntsman_defaults else None,
+                   help='Fried parameter r0 at 500 nm in mm ("auto", positive float, or "none") activating '
+                        'Cholesky-whitened Noll static+dynamic wavefront prior')
     g.add_argument('--lam-static', type=float, default=0.4,
                    help='L2 prior weight on shared static lens aberrations when --r0-mm is set (default: 0.4)')
     g.add_argument('--lam-temporal', type=float, default=0.0,
@@ -199,12 +262,27 @@ def _add_deconv_args(p, huntsman_defaults: bool = False):
                    help='sky-subtracted floor threshold activating exact left-censored Tobit NLL')
     g.add_argument('--target-cutoff-max', type=float,
                    help='optional upper spatial-frequency cap on target_otf in cycles per native pixel')
+    g.add_argument('--pad-target-border', action=argparse.BooleanOptionalAction,
+                   default=True if huntsman_defaults else False,
+                   help='reflect-pad interior object across patch border before ideal target_otf filtering')
     g.add_argument('--tv-weight', type=float, default=0.0,
-                   help='isotropic Huber total-variation weight in positive ADMM mode (default: 0)')
+                   help='isotropic open-boundary Huber total-variation weight in positive ADMM mode (default: 0)')
     g.add_argument('--fit-adr', action='store_true',
                    help='jointly fit intra-band atmospheric dispersion vector (point mode only)')
-    g.add_argument('--block-size', type=_block_size, default=25 if huntsman_defaults else 1,
-                   help='contiguous frame block size for speckle-decorrelated even/odd FRC splits')
+    g.add_argument('--chromatic-defocus', type=_finite_float, default=0.0,
+                   help='primary axial chromatic defocus Z4 coefficient (rad at 1 - lam_ref/lam; default: 0)')
+    g.add_argument('--fit-chromatic-defocus', action='store_true',
+                   help='jointly fit primary axial chromatic defocus coefficient (point mode only)')
+    g.add_argument('--secondary-defocus', type=_finite_float, default=0.0,
+                   help='folded quadratic secondary-spectrum Z4 coefficient (rad at (1 - lam_ref/lam)^2; default: 0)')
+    g.add_argument('--fit-secondary-defocus', action='store_true',
+                   help='jointly fit folded quadratic secondary-spectrum Z4 coefficient (point mode, M >= 3)')
+    g.add_argument('--diffusion-sigma', type=_diffusion_sigma, default=0.0,
+                   help='detector charge-diffusion / finite-exposure Gaussian sigma in native px (scalar or per-channel)')
+    g.add_argument('--coregister-bayer', action='store_true',
+                   help='reference Bayer R/G/B atmospheric dispersion to Green n_bar so channels stay co-registered')
+    g.add_argument('--block-size', type=_block_size, default='auto' if huntsman_defaults else 1,
+                   help='contiguous frame block size ("auto" or integer >= 1) for speckle-decorrelated even/odd FRC splits')
     g.add_argument('--frames', type=int, help='use the first/sharpest N prepared frames (default: all)')
     g.add_argument('--outer', type=int, default=10 if huntsman_defaults else 14,
                    help='outer (object/wavefront) iterations')
@@ -246,16 +324,25 @@ def _deconv_kwargs(args):
         sys.exit('error: give either --wavelengths or --bandpass, not both')
     if args.fit_adr and args.object_mode != 'point':
         sys.exit('error: --fit-adr requires --object-mode point')
+    if args.fit_chromatic_defocus and args.object_mode != 'point':
+        sys.exit('error: --fit-chromatic-defocus requires --object-mode point')
+    if args.fit_secondary_defocus and args.object_mode != 'point':
+        sys.exit('error: --fit-secondary-defocus requires --object-mode point')
     return dict(
         telescope=_telescope(args), wavelengths_nm=args.wavelengths, bandpass=args.bandpass,
         n_wavelengths=args.n_wavelengths, sed=args.sed, adr=args.adr,
         zenith_deg=args.zenith_angle, dispersion_deg=args.dispersion_angle,
         pressure_hpa=args.pressure, temp_c=args.temperature,
-        oversample=args.oversample, object_mode=args.object_mode,
+        oversample=args.oversample, pupil_mode=args.pupil_mode, n_pupil=args.n_pupil,
+        object_mode=args.object_mode, marginal=args.marginal,
         r0_mm=args.r0_mm, lam_static=args.lam_static, lam_temporal=args.lam_temporal,
         fit_photometry=args.fit_photometry, floor_dn=args.floor_dn,
-        target_cutoff_max_cyc_px=args.target_cutoff_max,
-        tv_weight=args.tv_weight, fit_adr=args.fit_adr, block_size=args.block_size,
+        target_cutoff_max_cyc_px=args.target_cutoff_max, pad_target_border=args.pad_target_border,
+        tv_weight=args.tv_weight, fit_adr=args.fit_adr,
+        chromatic_defocus=args.chromatic_defocus, fit_chromatic_defocus=args.fit_chromatic_defocus,
+        secondary_defocus=args.secondary_defocus, fit_secondary_defocus=args.fit_secondary_defocus,
+        diffusion_sigma_px=args.diffusion_sigma, coregister_bayer=args.coregister_bayer,
+        block_size=args.block_size,
         n_frames=args.frames, tag=args.tag, patch=args.patch, stride=args.stride, border=args.border,
         j_max=args.jmax, n_outer=args.outer, mu=args.mu, target_aperture_mm=args.target_aperture,
         signal_threshold=args.threshold, device=args.device, align=args.align, log=_log,
@@ -324,6 +411,10 @@ def cmd_huntsman(args):
         sys.exit('error: give either --wavelengths or --bandpass, not both')
     if args.fit_adr and args.object_mode != 'point':
         sys.exit('error: --fit-adr requires --object-mode point')
+    if args.fit_chromatic_defocus and args.object_mode != 'point':
+        sys.exit('error: --fit-chromatic-defocus requires --object-mode point')
+    if args.fit_secondary_defocus and args.object_mode != 'point':
+        sys.exit('error: --fit-secondary-defocus requires --object-mode point')
     if args.frc and args.object_mode == 'point':
         sys.exit('error: --frc cannot be used with --object-mode point (frozen impulse fixes the spatial spectrum a priori; use --object-mode positive)')
     tel = _telescope(args)
@@ -349,15 +440,25 @@ def cmd_huntsman(args):
             pressure_hpa=args.pressure,
             temp_c=args.temperature,
             oversample=args.oversample,
+            pupil_mode=args.pupil_mode,
+            n_pupil=args.n_pupil,
             object_mode=args.object_mode,
+            marginal=args.marginal,
             r0_mm=args.r0_mm,
             lam_static=args.lam_static,
             lam_temporal=args.lam_temporal,
             fit_photometry=args.fit_photometry,
             floor_dn=args.floor_dn,
             target_cutoff_max_cyc_px=args.target_cutoff_max,
+            pad_target_border=args.pad_target_border,
             tv_weight=args.tv_weight,
             fit_adr=args.fit_adr,
+            chromatic_defocus=args.chromatic_defocus,
+            fit_chromatic_defocus=args.fit_chromatic_defocus,
+            secondary_defocus=args.secondary_defocus,
+            fit_secondary_defocus=args.fit_secondary_defocus,
+            diffusion_sigma_px=args.diffusion_sigma,
+            coregister_bayer=args.coregister_bayer,
             patch=args.patch,
             stride=args.stride,
             border=args.border,
@@ -475,7 +576,7 @@ def build_parser():
     p.add_argument('capture', help='FITS cube, FITS frame directory, or .zip archive')
     p.add_argument('-o', '--workdir', required=True, help='output directory')
     p.add_argument('--frc', action='store_true',
-                   help='run speckle-decorrelated block-interleaved FRC (--block-size 25 default)')
+                   help='run speckle-decorrelated block-interleaved FRC (--block-size auto default)')
     _add_prep_args(p)
     _add_telescope_args(p, default_preset='huntsman-200mm')
     _add_deconv_args(p, huntsman_defaults=True)

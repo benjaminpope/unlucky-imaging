@@ -1508,6 +1508,7 @@ def prepare_fits_run(
             'saturated_fraction': track_meta['saturated_fraction'],
             'floor_clipping': track_meta['floor_clipping'],
             'integer_offsets_yx': offsets_yx.tolist(),
+            'timestamps_s': [float(x) for x in np.asarray(run.timestamps_s, dtype=np.float64)],
         },
         'version': __version__,
     }
@@ -1602,6 +1603,43 @@ def split_aspect_windows(
     return windows
 
 
+def resolve_block_size(
+    block_size: int | str,
+    n_total: int,
+    timestamps_s=None,
+    fps: float | None = None,
+) -> int:
+    """Resolve `block_size` ('auto' or integer >= 1) for speckle-decorrelated block-FRC."""
+    if isinstance(block_size, bool):
+        raise ValueError(f'block_size must be an integer >= 1 or "auto", got {block_size!r}')
+    if isinstance(block_size, str):
+        key = block_size.strip().lower()
+        if key == 'auto':
+            b_sz = 25
+            if timestamps_s is not None:
+                t = np.asarray(timestamps_s, dtype=np.float64).ravel()
+                t = t[np.isfinite(t)]
+                if t.size >= 2:
+                    diffs = np.diff(t)
+                    if np.all(diffs >= 0.0):
+                        dt_med = float(np.median(diffs))
+                        b_sz = max(10, int(math.ceil(0.10 / dt_med - 1e-9))) if dt_med > 0.0 else 25
+            elif fps is not None and math.isfinite(float(fps)) and float(fps) > 0.0:
+                b_sz = max(10, int(math.ceil(0.10 * float(fps) - 1e-9)))
+            return min(b_sz, max(1, int(n_total) // 2))
+        try:
+            val = int(key)
+        except ValueError as exc:
+            raise ValueError(f'block_size must be an integer >= 1 or "auto", got {block_size!r}') from exc
+    elif isinstance(block_size, (int, np.integer)):
+        val = int(block_size)
+    else:
+        raise ValueError(f'block_size must be an integer >= 1 or "auto", got {block_size!r}')
+    if val < 1:
+        raise ValueError(f'block_size must be >= 1, got {val}')
+    return val
+
+
 def block_interleaved_indices(n_frames: int, block_size: int = 25) -> tuple[np.ndarray, np.ndarray]:
     """Partition `0..n_frames-1` into two speckle-decorrelated block-interleaved halves (rule M1).
 
@@ -1651,7 +1689,7 @@ def run_huntsman(
     temp_c: float = 20.0,
     oversample: int | str = 'auto',
     object_mode: str = 'positive',
-    r0_mm: float | None = None,
+    r0_mm: float | str | None = 'auto',
     r0_wavelength_nm: float = 500.0,
     lam_static: float = 0.4,
     lam_temporal: float = 0.0,
@@ -1660,6 +1698,16 @@ def run_huntsman(
     target_cutoff_max_cyc_px: float | None = None,
     tv_weight: float = 0.0,
     fit_adr: bool = False,
+    pupil_mode: str = 'mft',
+    n_pupil: int = 64,
+    marginal: bool = True,
+    pad_target_border: bool = True,
+    chromatic_defocus: float = 0.0,
+    fit_chromatic_defocus: bool = False,
+    secondary_defocus: float = 0.0,
+    fit_secondary_defocus: bool = False,
+    diffusion_sigma_px: Any = 0.0,
+    coregister_bayer: bool = False,
     patch: int | None = None,
     stride: int | None = None,
     border: int | None = None,
@@ -1670,7 +1718,7 @@ def run_huntsman(
     target_aperture_mm: float | None = None,
     signal_threshold: float = 0.1,
     frc: bool = False,
-    block_size: int = 25,
+    block_size: int | str = 'auto',
     device: str | None = None,
     plots: bool = True,
     tag: str = '',
@@ -1723,6 +1771,13 @@ def run_huntsman(
     else:
         s_sz = int(stride)
 
+    n_prep = int(prep_out['cropped_cube'].shape[0])
+    n_tot = n_prep if n_frames is None else min(int(n_frames), n_prep)
+    h_info = prep_out['prep'].get('huntsman', {})
+    ts_raw = h_info.get('timestamps_s', prep_out.get('timestamps_s'))
+    ts_sel = np.asarray(ts_raw, dtype=np.float64)[:n_tot] if ts_raw is not None else None
+    resolved_bsize = resolve_block_size(block_size, n_tot, timestamps_s=ts_sel, fps=h_info.get('fps'))
+
     deconv_kw = dict(
         telescope=tel,
         wavelengths_nm=wavelengths_nm,
@@ -1758,13 +1813,23 @@ def run_huntsman(
         target_cutoff_max_cyc_px=target_cutoff_max_cyc_px,
         tv_weight=tv_weight,
         fit_adr=fit_adr,
-        block_size=block_size,
+        pupil_mode=pupil_mode,
+        n_pupil=n_pupil,
+        marginal=marginal,
+        pad_target_border=pad_target_border,
+        chromatic_defocus=chromatic_defocus,
+        fit_chromatic_defocus=fit_chromatic_defocus,
+        secondary_defocus=secondary_defocus,
+        fit_secondary_defocus=fit_secondary_defocus,
+        diffusion_sigma_px=diffusion_sigma_px,
+        coregister_bayer=coregister_bayer,
+        block_size=resolved_bsize,
         log=log,
     )
     summary = deconvolve(wd, half='all', **deconv_kw)
     if frc:
         for half_name in ('even', 'odd'):
-            log(f'--- {half_name} frames (block_size={block_size}) ---')
+            log(f'--- {half_name} frames (block_size={resolved_bsize}) ---')
             deconvolve(wd, half=half_name, **deconv_kw)
         frc_summary = compare_halves(
             wd / f'mfbd{tag}_even.npz',
@@ -1799,6 +1864,7 @@ __all__ = [
     'normalize_filter_name',
     'parse_sharpcap_settings',
     'prepare_fits_run',
+    'resolve_block_size',
     'resolve_huntsman_preset',
     'run_huntsman',
     'saturation_mask',
