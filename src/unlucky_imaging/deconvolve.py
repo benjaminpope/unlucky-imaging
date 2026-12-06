@@ -15,6 +15,7 @@ import json
 import math
 import pathlib
 import time
+import warnings
 
 import numpy as np
 import tifffile
@@ -34,7 +35,7 @@ from .bandpass import (
 from .cfa import bilinear_demosaic, channel_masks
 from .huntsman import block_interleaved_indices, resolve_block_size
 from .optics import Telescope, fit_r0_from_modes
-from .solver import PatchMFBD, estimate_shifts, resolve_oversample, select_device
+from .solver import PatchMFBD, estimate_initial_r0_500_mm, estimate_shifts, resolve_oversample, select_device
 
 DEFAULT_WAVELENGTHS = {'bayer': (650.0, 530.0, 460.0), 'mono': (550.0,)}
 
@@ -167,7 +168,8 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
                fit_adr: bool = False, block_size: int | str = 1,
                pupil_mode: str = 'fft', n_pupil: int = 64, marginal: bool = False,
                pad_target_border: bool = False, chromatic_defocus: float = 0.0,
-               fit_chromatic_defocus: bool = False, diffusion_sigma_px=0.0,
+               fit_chromatic_defocus: bool = False, secondary_defocus: float = 0.0,
+               fit_secondary_defocus: bool = False, diffusion_sigma_px=0.0,
                coregister_bayer: bool = False):
     """Deconvolve the aligned stack in `prep_dir` patch by patch; returns a summary dict.
 
@@ -222,7 +224,15 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     if fit_chromatic_defocus and object_mode != 'point':
         raise ValueError(
             "fit_chromatic_defocus=True requires object_mode='point'; in blind modes ('unconstrained' "
-            "or 'positive'), chromatic object structure is degenerate with refractive secondary spectrum"
+            "or 'positive'), chromatic object structure is degenerate with primary axial chromatic defocus"
+        )
+    if isinstance(secondary_defocus, bool) or not math.isfinite(float(secondary_defocus)):
+        raise ValueError(f'secondary_defocus must be a finite float, got {secondary_defocus!r}')
+    c_sec_in = float(secondary_defocus)
+    if fit_secondary_defocus and object_mode != 'point':
+        raise ValueError(
+            "fit_secondary_defocus=True requires object_mode='point'; in blind modes ('unconstrained' "
+            "or 'positive'), chromatic object structure is degenerate with folded quadratic secondary spectrum"
         )
 
     if isinstance(diffusion_sigma_px, bool):
@@ -354,21 +364,29 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
     z_eff = min(math.degrees(math.atan(math.hypot(*adr_vec))), 88.99) if adr_vec is not None else 0.0
     if fit_adr and n_wavelengths == 'auto':
         z_eff = max(z_eff, z_deg, 60.0)
-    dr0_band = None
+    r0_eff_500: float | None = None
     if r0_mm_num is not None:
+        r0_eff_500 = r0_mm_num * ((500.0 / r0_wl) ** 1.2)
+    elif r0_auto:
         lam_med_pilot = float(np.median([b.effective_wavelength_nm for b in pilot_bands]))
-        r0_ref_pilot = r0_mm_num * ((lam_med_pilot / r0_wl) ** 1.2)
-        dr0_band = telescope.aperture_mm / r0_ref_pilot
-    bands = (pilot_bands if (z_eff == 0.0 and (dr0_band is None or dr0_band <= 13.0)) else
+        r0_eff_500 = estimate_initial_r0_500_mm(
+            fill, telescope, lam_med_pilot,
+            border=min(border, max(0, (min(H, W) - 1) // 4)),
+            object_mode=object_mode,
+        )
+    bands = (pilot_bands if (z_eff == 0.0 and r0_eff_500 is None) else
              resolve_bandpass(bandpass=bandpass, wavelengths_nm=wavelengths_nm, camera=meta['camera'],
                               n_wavelengths=n_wavelengths, sed=sed, aperture_mm=telescope.aperture_mm,
                               zenith_deg=z_eff, pressure_hpa=pressure_hpa, temp_c=temp_c,
-                              d_over_r0=dr0_band))
+                              r0_mm=r0_eff_500))
     m_max_bands = max(len(b.wavelengths_nm) for b in bands)
     if fit_adr and m_max_bands <= 1:
         raise ValueError('fit_adr=True requires polychromatic bands with M >= 2 sub-wavelengths')
     if fit_chromatic_defocus and m_max_bands <= 1:
         raise ValueError('fit_chromatic_defocus=True requires polychromatic bands with M >= 2 sub-wavelengths')
+    n_distinct_wl = len({round(float(w), 6) for b in bands for w in b.wavelengths_nm})
+    if fit_secondary_defocus and n_distinct_wl < 3:
+        raise ValueError('fit_secondary_defocus=True requires at least M >= 3 distinct wavelengths')
     wl = np.array([b.effective_wavelength_nm for b in bands], dtype=float)
     cut_pairs = [telescope.band_cutoff(b) for b in bands]
     cut = [c_e for c_e, _ in cut_pairs]
@@ -398,17 +416,21 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
             chromatic_beam_shear_mm(b, zenith_deg=z_eff, pressure_hpa=pressure_hpa, temp_c=temp_c)
             for b in bands
         )
-        shear_limit_mm = r0_mm_num if r0_mm_num is not None else 50.0
+        lam_med_sh = float(np.median(wl))
+        shear_limit_mm = (
+            r0_eff_500 * ((lam_med_sh / 500.0) ** 1.2)
+            if r0_eff_500 is not None else 50.0
+        )
         if max_shear_mm > shear_limit_mm:
             log(
                 f'warning: high-altitude chromatic beam shear ({max_shear_mm:.1f} mm at 10 km, '
                 f'z_eff = {z_eff:.1f} deg) exceeds {shear_limit_mm:.1f} mm; upper-troposphere '
                 'speckles may partially decorrelate across the passband'
             )
-    if border > 0 and (r0_mm_num is not None or adr_vec is not None):
-        if r0_mm_num is not None:
+    if border > 0 and (r0_eff_500 is not None or adr_vec is not None):
+        if r0_eff_500 is not None:
             lam_med_nm = float(np.median(wl))
-            r0_ref_m = (r0_mm_num * ((lam_med_nm / r0_wl) ** 1.2)) * 1e-3
+            r0_ref_m = (r0_eff_500 * ((lam_med_nm / 500.0) ** 1.2)) * 1e-3
             fwhm_see_px = (0.98 * (lam_med_nm * 1e-9) / r0_ref_m / ARCSEC) / telescope.pixel_scale_arcsec
         else:
             fwhm_see_px = 0.0
@@ -528,10 +550,12 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
                   pupil_mode=pm_eff, n_pupil=int(n_pup), marginal=bool(eff_marginal),
                   pad_target_border=bool(pad_target_border),
                   chromatic_defocus=float(c_chr_in), fit_chromatic_defocus=bool(fit_chromatic_defocus),
+                  secondary_defocus=float(c_sec_in), fit_secondary_defocus=bool(fit_secondary_defocus),
                   diffusion_sigma_px=[float(x) for x in diff_c] if C > 1 else float(diff_c[0]),
                   coregister_bayer=bool(coregister_bayer),
                   r0_mm=r0_mm_num,
                   r0_auto=bool(r0_auto),
+                  r0_auto_updated=False if r0_auto else None,
                   r0_wavelength_nm=r0_wl,
                   lam_static=float(lam_static), lam_temporal=float(lam_temporal),
                   fit_photometry=bool(fit_photometry),
@@ -552,7 +576,8 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
 
     rows = []
     wf_records = []
-    resolved_r0_patches: list[float] = []
+    updated_r0_patches: list[float] = []
+    fallback_r0_patches: list[float] = []
     best_r0_flux = -math.inf
     t_start = time.time()
     for n, (y, x) in enumerate(active):
@@ -585,6 +610,7 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
             target_cutoff_max_cyc_px=eff_target_cap, fit_adr=fit_adr,
             pupil_mode=pm_eff, n_pupil=n_pup, marginal=eff_marginal,
             chromatic_defocus=c_chr_in, fit_chromatic_defocus=fit_chromatic_defocus,
+            secondary_defocus=c_sec_in, fit_secondary_defocus=fit_secondary_defocus,
             diffusion_sigma_px=diff_c, coregister_bayer=coregister_bayer,
         )
         dec.shifts = (init - init.mean(0)).to(dec.device)
@@ -605,9 +631,17 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
             params['adr_vec'] = [float(dec.adr_vec[0]), float(dec.adr_vec[1])]
         if fit_chromatic_defocus:
             params['chromatic_defocus'] = float(dec.chromatic_defocus)
+        if fit_secondary_defocus:
+            params['secondary_defocus'] = float(dec.secondary_defocus)
         if r0_auto and dec.r0_mm is not None:
-            resolved_r0_patches.append(float(dec.r0_mm))
-            params['r0_mm'] = round(float(np.median(resolved_r0_patches)), 4)
+            if dec.auto_r0_updated:
+                updated_r0_patches.append(float(dec.r0_mm))
+                params['r0_auto_updated'] = True
+                params['r0_mm'] = round(float(np.median(updated_r0_patches)), 4)
+            else:
+                fallback_r0_patches.append(float(dec.r0_mm))
+                if not updated_r0_patches:
+                    params['r0_mm'] = round(float(np.median(fallback_r0_patches)), 4)
 
         if (dec.r0_mm is not None or object_mode == 'point') and K >= 2:
             wf_records.append(dict(
@@ -655,6 +689,13 @@ def deconvolve(prep_dir, telescope: Telescope, wavelengths_nm=None, n_frames=Non
             f'{time.time() - t0:.0f} s (elapsed {elapsed / 60:.1f} min, '
             f'~{elapsed / (n + 1) * (len(active) - n - 1) / 60:.1f} min left)')
         _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, elapsed, s_eff, wf_records)
+    if active and r0_auto and not updated_r0_patches and n_outer > shift_only_outer:
+        msg = (
+            f"r0_mm='auto' could not fit empirical-Bayes r0 above noise on any patch; "
+            f"retained initial fallback r0_mm={params['r0_mm']}"
+        )
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
+        log(f'warning: {msg}')
     if not active:
         _write(out_dir, stem, acc, diag, fill, planet, idx, rows, params, bayer, 0.0, s_eff, wf_records)
     summary = json.loads((out_dir / f'{stem}.json').read_text())

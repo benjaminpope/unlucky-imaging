@@ -163,6 +163,88 @@ def _zero_mean_mode_seed(k: int, j: int, scale: float = 1e-3) -> tuple[torch.Ten
     return scale * (raw / rms), stat_signs
 
 
+def _pack_alias_blocks(x_fine: torch.Tensor, s: int, n_nat: int, m_cfa: float) -> torch.Tensor:
+    """Pack `(..., Nf, Nf)` Fourier array into Brillouin-zone alias blocks `(..., N_bz, B)`."""
+    lead = x_fine.shape[:-2]
+    L = len(lead)
+    x_nat = x_fine.reshape(*lead, s, n_nat, s, n_nat)
+    if m_cfa > 0.75 or (n_nat % 2 != 0):
+        return x_nat.permute(*range(L), L + 1, L + 3, L, L + 2).reshape(*lead, n_nat * n_nat, s * s)
+    half = n_nat // 2
+    if m_cfa > 0.375:
+        h0 = x_nat[..., :, :half, :, :]
+        h1 = torch.roll(x_nat[..., :, half:, :, :], shifts=-half, dims=-1)
+        stacked = torch.stack([h0, h1], dim=L)
+        return stacked.permute(*range(L), L + 2, L + 4, L, L + 1, L + 3).reshape(
+            *lead, half * n_nat, 2 * s * s
+        )
+    x_rb = x_fine.reshape(*lead, s, 2, half, s, 2, half)
+    return x_rb.permute(*range(L), L + 2, L + 5, L, L + 1, L + 3, L + 4).reshape(
+        *lead, half * half, 4 * s * s
+    )
+
+
+def estimate_initial_r0_500_mm(mean_img, telescope: Telescope, reference_wavelength_nm: float,
+                               border: int = 0, object_mode: str = 'positive') -> float:
+    """Initial 500 nm Fried parameter [mm] from interior stack seeing width (fallback 45.0 mm).
+
+    In blind extended modes (`object_mode != 'point'`), uses the minimum of the half-maximum area
+    width and the sharpest 10-90% limb-gradient width so resolved targets (satellites, moons, planets)
+    never conflate target angular diameter with atmospheric seeing.
+    """
+    arr = mean_img.detach().cpu().numpy() if torch.is_tensor(mean_img) else np.asarray(mean_img)
+    arr64 = np.asarray(arr, dtype=np.float64)
+    if arr64.ndim == 3:
+        arr64 = arr64.mean(axis=0)
+    if arr64.ndim != 2 or arr64.size == 0:
+        return 45.0
+    b = int(border)
+    if b > 0 and 2 * b < min(arr64.shape):
+        mean_in = arr64[b:arr64.shape[0] - b, b:arr64.shape[1] - b]
+    else:
+        mean_in = arr64
+    if mean_in.size == 0 or not np.all(np.isfinite(mean_in)):
+        return 45.0
+    bg = float(np.percentile(mean_in, 10.0))
+    pos = np.maximum(mean_in - bg, 0.0)
+    pk = float(pos.max())
+    if not math.isfinite(pk) or pk <= 0.0:
+        return 45.0
+    n_half = int(np.sum(pos >= 0.5 * pk))
+    fwhm_area_px = (
+        2.0 * math.sqrt(n_half / math.pi)
+        if (0 < n_half <= 0.25 * pos.size)
+        else float('inf')
+    )
+    fwhm_limb_px = float('inf')
+    if mean_in.shape[0] >= 3 and mean_in.shape[1] >= 3:
+        gy = np.diff(pos, axis=0)
+        gx = np.diff(pos, axis=1)
+        gnorm = np.hypot(0.5 * (gy[:, :-1] + gy[:, 1:]), 0.5 * (gx[:-1, :] + gx[1:, :]))
+        g_max = float(gnorm.max()) if gnorm.size > 0 else 0.0
+        if math.isfinite(g_max) and g_max > 1e-12:
+            above = pos[pos >= 0.5 * pk]
+            p_hi = float(np.percentile(above, 90.0)) if above.size > 0 else pk
+            coeff = 1.428 if object_mode == 'point' else 1.05
+            fwhm_limb_px = coeff * p_hi / g_max
+    if object_mode == 'point' and math.isfinite(fwhm_area_px):
+        fwhm_px = fwhm_area_px
+    else:
+        fwhm_px = min(fwhm_area_px, fwhm_limb_px)
+    if not math.isfinite(fwhm_px) or fwhm_px <= 0.0:
+        return 45.0
+    lam_ref_nm = float(reference_wavelength_nm)
+    fwhm_meas_rad = fwhm_px * telescope.pixel_scale_arcsec * ARCSEC
+    lam_ref_m = lam_ref_nm * 1e-9
+    fwhm_airy_rad = 1.028 * lam_ref_m / (telescope.aperture_mm * 1e-3)
+    fwhm_see_rad = math.sqrt(max(fwhm_meas_rad ** 2 - fwhm_airy_rad ** 2, (0.25 * ARCSEC) ** 2))
+    r0_ref_mm = 1e3 * 0.98 * lam_ref_m / fwhm_see_rad
+    r0_500_mm = r0_ref_mm * ((500.0 / lam_ref_nm) ** 1.2)
+    if not math.isfinite(r0_500_mm) or r0_500_mm <= 0.0:
+        return 45.0
+    return float(np.clip(r0_500_mm, 20.0, 120.0))
+
+
 def estimate_shifts(frames, ref):
     """Sub-pixel shifts of frames (K, H, W) relative to ref (H, W), torch tensors.
 
@@ -216,6 +298,7 @@ class PatchMFBD:
                  target_cutoff_max_cyc_px: float | None = None, fit_adr: bool = False,
                  pupil_mode: str = 'fft', n_pupil: int = 64, marginal: bool = False,
                  chromatic_defocus: float = 0.0, fit_chromatic_defocus: bool = False,
+                 secondary_defocus: float = 0.0, fit_secondary_defocus: bool = False,
                  diffusion_sigma_px=0.0, coregister_bayer: bool = False):
         self.device = select_device(device)
         dev = self.device
@@ -274,10 +357,27 @@ class PatchMFBD:
             raise ValueError(
                 "fit_chromatic_defocus=True requires object_mode='point'; in blind modes "
                 "('unconstrained' or 'positive'), chromatic object structure is degenerate with "
-                'refractive secondary spectrum'
+                'primary axial chromatic defocus'
             )
         if self.fit_chromatic_defocus and self.M <= 1:
             raise ValueError('fit_chromatic_defocus=True requires polychromatic bands with M >= 2 sub-wavelengths')
+
+        if isinstance(secondary_defocus, bool):
+            raise ValueError(f'secondary_defocus must be a finite float, got {secondary_defocus!r}')
+        c_sec = float(secondary_defocus)
+        if not math.isfinite(c_sec):
+            raise ValueError(f'secondary_defocus must be finite, got {secondary_defocus!r}')
+        self.secondary_defocus: float = c_sec
+        self.fit_secondary_defocus = bool(fit_secondary_defocus)
+        if self.fit_secondary_defocus and self.object_mode != 'point':
+            raise ValueError(
+                "fit_secondary_defocus=True requires object_mode='point'; in blind modes "
+                "('unconstrained' or 'positive'), chromatic object structure is degenerate with "
+                'folded quadratic secondary spectrum'
+            )
+        n_distinct_wl = len({round(float(w), 6) for b in self.bands for w in b.wavelengths_nm})
+        if self.fit_secondary_defocus and n_distinct_wl < 3:
+            raise ValueError('fit_secondary_defocus=True requires at least M >= 3 distinct wavelengths')
 
         if isinstance(diffusion_sigma_px, bool):
             raise ValueError(
@@ -513,13 +613,15 @@ class PatchMFBD:
             raise ValueError(f'r0_wavelength_nm must be finite and > 0, got {r0_wavelength_nm!r}')
         self.r0_wavelength_nm = r0_wl
         self.auto_r0 = False
+        self.auto_r0_updated = False
         if isinstance(r0_mm, bool):
             raise ValueError(f'r0_mm must be a positive float, "auto", or None, got {r0_mm!r}')
         if isinstance(r0_mm, str):
             r0_key = r0_mm.strip().lower()
             if r0_key == 'auto':
                 self.auto_r0 = True
-                r0_init = self._estimate_initial_r0_500_mm()
+                r0_init_500 = self._estimate_initial_r0_500_mm()
+                r0_init = r0_init_500 * ((self.r0_wavelength_nm / 500.0) ** 1.2)
             else:
                 try:
                     r0_init = float(r0_key)
@@ -576,29 +678,13 @@ class PatchMFBD:
             self.L_noll_inv = torch.zeros((0, 0), dtype=torch.float32, device=self.device)
 
     def _estimate_initial_r0_500_mm(self) -> float:
-        """Initial 500 nm Fried parameter [mm] estimated from the interior stack FWHM (fallback 45.0 mm)."""
+        """Initial 500 nm Fried parameter [mm] estimated from interior seeing/limb width (fallback 45.0 mm)."""
         with torch.no_grad():
-            sl = slice(self.border, self.N - self.border) if self.border > 0 else slice(None)
-            mean_in = self._native_gap_filled_mean().mean(0)[sl, sl].detach().cpu().numpy().astype(np.float64)
-        if mean_in.size == 0 or not np.all(np.isfinite(mean_in)):
-            return 45.0
-        bg = float(np.percentile(mean_in, 10.0))
-        pos = np.maximum(mean_in - bg, 0.0)
-        pk = float(pos.max())
-        if not math.isfinite(pk) or pk <= 0.0:
-            return 45.0
-        n_half = int(np.sum(pos >= 0.5 * pk))
-        if n_half <= 0 or n_half > 0.25 * pos.size:
-            return 45.0
-        fwhm_meas_rad = 2.0 * math.sqrt(n_half / math.pi) * self.telescope.pixel_scale_arcsec * ARCSEC
-        lam_ref_m = self.reference_wavelength_nm * 1e-9
-        fwhm_airy_rad = 1.028 * lam_ref_m / (self.telescope.aperture_mm * 1e-3)
-        fwhm_see_rad = math.sqrt(max(fwhm_meas_rad ** 2 - fwhm_airy_rad ** 2, (0.25 * ARCSEC) ** 2))
-        r0_ref_mm = 1e3 * 0.98 * lam_ref_m / fwhm_see_rad
-        r0_500_mm = r0_ref_mm * ((500.0 / self.reference_wavelength_nm) ** 1.2)
-        if not math.isfinite(r0_500_mm) or r0_500_mm <= 0.0:
-            return 45.0
-        return float(np.clip(r0_500_mm, 20.0, 120.0))
+            mean_2d = self._native_gap_filled_mean().mean(0).detach().cpu().numpy()
+        return estimate_initial_r0_500_mm(
+            mean_2d, self.telescope, self.reference_wavelength_nm,
+            border=self.border, object_mode=self.object_mode,
+        )
 
     def _build_optics_tensors(self, rdtype: torch.dtype, dev: torch.device):
         key = (rdtype, dev)
@@ -894,17 +980,21 @@ class PatchMFBD:
             return torch.as_tensor(self._floor_np[sl], dtype=torch.float64, device=dev_out)[:, None, None, None]
         return self._floor_t[sl].to(device=dev_out, dtype=rdtype)[:, None, None, None]
 
-    def otf(self, modes, shifts, adr_vec=None, chromatic_defocus=None):
+    def otf(self, modes, shifts, adr_vec=None, chromatic_defocus=None, secondary_defocus=None):
         """Polychromatic + intra-band ADR OTFs including shift ramp & diffusion MTF, (k, C, Nf, Nf) complex."""
         rdtype = torch.promote_types(modes.dtype, shifts.dtype)
         if torch.is_tensor(adr_vec):
             rdtype = torch.promote_types(rdtype, adr_vec.dtype)
         if torch.is_tensor(chromatic_defocus):
             rdtype = torch.promote_types(rdtype, chromatic_defocus.dtype)
+        if torch.is_tensor(secondary_defocus):
+            rdtype = torch.promote_types(rdtype, secondary_defocus.dtype)
         dev = modes.device
         av = self.adr_vec if adr_vec is None else adr_vec
         c_chr = self.chromatic_defocus if chromatic_defocus is None else chromatic_defocus
+        c_sec = self.secondary_defocus if secondary_defocus is None else secondary_defocus
         has_chr = torch.is_tensor(c_chr) or (float(c_chr) != 0.0)
+        has_sec = torch.is_tensor(c_sec) or (float(c_sec) != 0.0)
         adr_pref = (2.0 * math.pi / self.N) if self.oversample == 1 else (2.0 * math.pi * self.oversample / self.Nf)
 
         psf_poly = None
@@ -922,6 +1012,8 @@ class PatchMFBD:
                 phase = opd[:, None] * ps_q
                 if has_chr:
                     phase = phase + c_chr * (1.0 - ps_q) * z4_0[None, None]
+                if has_sec:
+                    phase = phase + c_sec * ((1.0 - ps_q) ** 2) * z4_0[None, None]
                 if av is not None:
                     dn_rc_q = (dn_mat[:, q] * rc_mat[:, q])[None, :, None, None]
                     phase = phase - adr_pref * dn_rc_q * (av[0] * uy_p + av[1] * ux_p)
@@ -938,7 +1030,7 @@ class PatchMFBD:
         else:
             uy, ux, fy, fx, pupil, basis, w_mat, p_scale, dn_mat = self._build_optics_tensors(rdtype, dev)
             z4_fft = (self._get_fft_z4(rdtype, dev)
-                      if (has_chr and not (self.js and self.js[0] == 4)) else None)
+                      if ((has_chr or has_sec) and not (self.js and self.js[0] == 4)) else None)
             for q in range(self.M):
                 w_np_q = self._band_weights_np[:, q]
                 if w_np_q.max() <= 0.0:
@@ -946,9 +1038,12 @@ class PatchMFBD:
                 w_q = w_mat[:, q]
                 ps_q = p_scale[:, q][None, :, None, None]
                 phase = torch.einsum('kj,cjxy->kcxy', modes, basis[:, q]) * ps_q
-                if has_chr:
+                if has_chr or has_sec:
                     z4_q = basis[:, q, 0] if z4_fft is None else z4_fft[:, q]
-                    phase = phase + c_chr * (1.0 - ps_q) * z4_q[None]
+                    if has_chr:
+                        phase = phase + c_chr * (1.0 - ps_q) * z4_q[None]
+                    if has_sec:
+                        phase = phase + c_sec * ((1.0 - ps_q) ** 2) * z4_q[None]
                 if av is not None:
                     dn_q = dn_mat[:, q][None, :, None, None]
                     phase = phase - adr_pref * dn_q * (av[0] * uy + av[1] * ux)
@@ -979,14 +1074,16 @@ class PatchMFBD:
             yield slice(lo, min(lo + step, self.K))
 
     def _residual_loss(self, s, modes, shifts, O, alpha=None, b=None, adr_vec=None,
-                       chromatic_defocus=None, h_precomp=None):
+                       chromatic_defocus=None, secondary_defocus=None, h_precomp=None):
         """Weighted negative log-likelihood (Gaussian L2 + optional Tobit floor NLL) for slice `s`."""
         if (alpha is None and b is None and adr_vec is None and chromatic_defocus is None
-                and h_precomp is None and self._is_vanilla_s1()):
+                and secondary_defocus is None and h_precomp is None and self._is_vanilla_s1()):
             model = torch.fft.ifft2(self.otf(modes, shifts) * O[None]).real  # (k, C, N, N)
             return 0.5 * (self.W[None] * (model - self.data[s, None]) ** 2).sum()
 
-        h = self.otf(modes, shifts, adr_vec=adr_vec, chromatic_defocus=chromatic_defocus) if h_precomp is None else h_precomp
+        h = (self.otf(modes, shifts, adr_vec=adr_vec, chromatic_defocus=chromatic_defocus,
+                      secondary_defocus=secondary_defocus)
+             if h_precomp is None else h_precomp)
         rdtype = h.real.dtype
         conv = torch.fft.ifft2(h * O.to(h.dtype)[None]).real  # (k, C, Nf, Nf)
         m_nat = self._bin_to_native(conv)                     # (k, C, N, N)
@@ -1384,8 +1481,8 @@ class PatchMFBD:
 
     # ------------------------------------------------------------------ wavefront step
     def _twin_basin_check(self, active_mask: torch.Tensor | None = None):
-        """Exact total-phase twin check a_dyn_even -> -a_dyn_even - 2*a_stat_even on clear pupils (M2)."""
-        if self.r0_mm is None or len(self.js) == 0 or self.telescope.obstruction_mm != 0.0:
+        """Exact total-phase twin check a_dyn_even -> -a_dyn_even - 2*a_stat_even on centrosymmetric pupils."""
+        if self.r0_mm is None or len(self.js) == 0:
             return
         even_np = (self.radial_orders % 2) == 0
         if not np.any(even_np) or np.all(even_np):
@@ -1424,16 +1521,21 @@ class PatchMFBD:
             self.modes_dynamic = self.z_dynamic @ self.L_noll.T
             self.modes = self.modes_dynamic + self.modes_static[None, :]
 
-    def _marginal_logdet_and_grad(self, S: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Brillouin-folded Szego marginal log-determinant `0.5 * logdet(A^T W A + R) - const` and `d(ld)/dS`."""
-        rdtype = S.dtype
-        dev = S.device
+    def _marginal_g_mult(self, rdtype: torch.dtype, dev: torch.device) -> tuple[float, torch.Tensor]:
+        """Interior area fraction `f_int` and Fourier prior-normalized multiplier `g_mult` `(C, Nf, Nf)`."""
         N = self.N
         s = self.oversample
         Nf = self.Nf
         f_int = ((N - 2 * self.border) / N) ** 2 if self.border > 0 else 1.0
         wbar = self._mean_weight_per_channel().to(dtype=rdtype, device=dev)
         w_int = wbar / max(f_int, 1e-12)
+        f_eff = f_int
+        if self.object_mode == 'positive':
+            # Laplace marginalization on the KKT active cone {o_int > 0}: zero-clamped sky pixels are fixed
+            bf = self.border * s
+            o_in = self.obj.detach()[:, bf:Nf - bf, bf:Nf - bf] if bf > 0 else self.obj.detach()
+            supp = max(float((o_in > 0.0).to(torch.float64).mean()), 1.0 / max(o_in.numel(), 1))
+            f_eff = f_int * supp
         inv_s2 = 1.0 / float(s * s)
         obj_pow = self._obj_power.to(dtype=rdtype, device=dev)
         rho = self.rho.to(dtype=rdtype, device=dev)
@@ -1441,15 +1543,113 @@ class PatchMFBD:
         if self.object_mode == 'positive' and float(self._last_tv_weight) > 0.0:
             sig_o = torch.sqrt(obj_pow)[:, None, None]
             tv_eff = (30.0 * float(self._last_tv_weight) / s) / sig_o
+            delta_fine = (0.05 / s) * sig_o
+            eps_tv = (1e-12 * sig_o) ** 2
+            z_pos = torch.clamp(self.obj.detach().to(dtype=rdtype, device=dev), min=0.0)
+            gy, gx = _grad_open_2d(z_pos)
+            gnorm = torch.sqrt(gy * gy + gx * gx + eps_tv)
+            w_tv = tv_eff / torch.maximum(gnorm, delta_fine)
             f_fine = torch.fft.fftfreq(Nf, dtype=rdtype, device=dev)
             lap_eig = 4.0 * (torch.sin(math.pi * f_fine)[:, None] ** 2 + torch.sin(math.pi * f_fine)[None, :] ** 2)
-            reg_c = reg_c + (tv_eff / torch.clamp(sig_o, min=1e-12)) * lap_eig[None]
+            reg_c = reg_c + w_tv.mean(dim=(-2, -1), keepdim=True) * lap_eig[None]
 
         reg_safe = reg_c.clone()
         reg_safe[:, 0, 0] = 1.0
         mbox_sq = self.mbox_sq.to(dtype=rdtype, device=dev)
         g_mult = (w_int[:, None, None] * inv_s2) * mbox_sq[None] / reg_safe
         g_mult[:, 0, 0] = 0.0
+        return f_eff, g_mult
+
+    def _init_alias_gram(self, cdtype: torch.dtype, dev: torch.device) -> list[torch.Tensor]:
+        """Allocate per-channel `(N_bz, B, B)` Hermitian Brillouin-zone alias Gram accumulators."""
+        N = self.N
+        s = self.oversample
+        out = []
+        for c in range(self.C):
+            m_cfa = float(self.masks[c].mean())
+            if m_cfa > 0.75 or (N % 2 != 0):
+                n_bz, b_sz = N * N, s * s
+            elif m_cfa > 0.375:
+                n_bz, b_sz = (N // 2) * N, 2 * s * s
+            else:
+                n_bz, b_sz = (N // 2) * (N // 2), 4 * s * s
+            out.append(torch.zeros((n_bz, b_sz, b_sz), dtype=cdtype, device=dev))
+        return out
+
+    def _accum_alias_gram_(self, gram_list: list[torch.Tensor], h_sl: torch.Tensor, al_sl: torch.Tensor):
+        """In-place Pass-1 chunk accumulation `Sigma_c += sum_k alpha_k^2 h_k^* h_k^T` across `B` aliases."""
+        N = self.N
+        s = self.oversample
+        rdtype = h_sl.real.dtype
+        for c in range(self.C):
+            m_cfa = float(self.masks[c].mean())
+            h_blk = _pack_alias_blocks(h_sl[:, c], s, N, m_cfa)
+            al_c = al_sl[:, 0 if al_sl.shape[1] == 1 else c, 0, 0].to(rdtype)
+            w_h = al_c[:, None, None] * h_blk
+            gram_list[c] = gram_list[c] + torch.einsum('knp,knq->npq', w_h.conj(), w_h)
+
+    def _marginal_gram_logdet_and_psi(self, gram_list: list[torch.Tensor],
+                                      rdtype: torch.dtype) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Exact `B x B` Brillouin-zone Szego log-determinant and Pass-2 Hermitian adjoint `Psi_c`."""
+        dev = gram_list[0].device
+        cdtype = gram_list[0].dtype
+        gram_dev = torch.device('cpu') if dev.type == 'mps' else dev
+        N = self.N
+        s = self.oversample
+        f_int, g_mult = self._marginal_g_mult(torch.float64, gram_dev)
+
+        ld_total = torch.zeros((), dtype=torch.float64, device=gram_dev)
+        psi_list: list[torch.Tensor] = []
+        for c in range(self.C):
+            m_cfa = float(self.masks[c].mean())
+            sig64 = gram_list[c].to(device=gram_dev, dtype=torch.complex128)
+            g_blk = torch.clamp(_pack_alias_blocks(g_mult[c], s, N, m_cfa), min=0.0)
+            b_sz = sig64.shape[-1]
+            if b_sz == 1:
+                tau = g_blk[:, 0] * sig64[:, 0, 0].real
+                ld_total = ld_total + 0.5 * f_int * torch.log1p(tau).sum()
+                psi_1 = ((0.5 * f_int * g_blk[:, 0]) / (1.0 + tau)).to(dtype=cdtype, device=dev)[:, None, None]
+                psi_list.append(psi_1)
+                continue
+            sqrt_g = torch.sqrt(g_blk).to(torch.complex128)
+            eye_b = torch.eye(b_sz, dtype=torch.complex128, device=gram_dev)[None]
+            m_blk = eye_b + sqrt_g[:, :, None] * sig64 * sqrt_g[:, None, :]
+            m_blk = 0.5 * (m_blk + m_blk.conj().transpose(-2, -1))
+            L_chol, info = torch.linalg.cholesky_ex(m_blk)
+            if int(info.max()) == 0:
+                ld_blk = 2.0 * torch.log(torch.diagonal(L_chol, dim1=-2, dim2=-1).real).sum(dim=-1)
+                m_inv = torch.cholesky_inverse(L_chol)
+            else:
+                _, ld_blk = torch.linalg.slogdet(m_blk)
+                m_inv = torch.linalg.inv(m_blk)
+            ld_total = ld_total + 0.5 * f_int * ld_blk.sum()
+            psi64 = (0.5 * f_int) * (sqrt_g[:, :, None] * m_inv.transpose(-2, -1) * sqrt_g[:, None, :])
+            psi_list.append(psi64.to(dtype=cdtype, device=dev))
+        return ld_total.to(dtype=rdtype, device=dev), psi_list
+
+    def _alias_gram_surrogate(self, psi_list: list[torch.Tensor], h_sl: torch.Tensor,
+                              al_sl: torch.Tensor) -> torch.Tensor:
+        """Pass-2 quadratic surrogate `sum_{c,k,n} alpha_k^2 h_{k,n}^H Psi_{c,n} h_{k,n}`."""
+        N = self.N
+        s = self.oversample
+        rdtype = h_sl.real.dtype
+        surr = torch.zeros((), dtype=rdtype, device=h_sl.device)
+        for c in range(self.C):
+            m_cfa = float(self.masks[c].mean())
+            h_blk = _pack_alias_blocks(h_sl[:, c], s, N, m_cfa)
+            al2 = (al_sl[:, 0 if al_sl.shape[1] == 1 else c, 0, 0].to(rdtype) ** 2)[:, None]
+            quad = torch.einsum('knp,npq,knq->kn', h_blk.conj(), psi_list[c], h_blk).real
+            surr = surr + (al2 * quad).sum()
+        return surr
+
+    def _marginal_logdet_and_grad(self, S: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Diagonal (zero-shift / single-frame) Brillouin-folded Szego log-det and `d(ld)/dS`."""
+        rdtype = S.dtype
+        dev = S.device
+        N = self.N
+        s = self.oversample
+        Nf = self.Nf
+        f_int, g_mult = self._marginal_g_mult(rdtype, dev)
 
         ld_total = torch.zeros((), dtype=rdtype, device=dev)
         G_S = torch.empty_like(S)
@@ -1498,13 +1698,14 @@ class PatchMFBD:
                 )
             marg_nll = 0.0
             if self.marginal:
-                S_acc = torch.zeros((self.C, self.Nf, self.Nf), dtype=self.modes.dtype, device=self.device)
+                cdtype = torch.complex64 if self.modes.dtype == torch.float32 else torch.complex128
+                gram_list = self._init_alias_gram(cdtype, self.device)
                 for sl in self._chunks():
                     m_sl = (self.modes[sl] * active_mask[None, :]) if active_mask is not None else self.modes[sl]
                     h_sl = self.otf(m_sl, self.shifts[sl])
                     al_sl = self._slice_alpha(sl, None, h_sl.real.dtype)
-                    S_acc = S_acc + (al_sl ** 2 * (h_sl.abs() ** 2)).sum(0)
-                ld_val, _ = self._marginal_logdet_and_grad(S_acc)
+                    self._accum_alias_gram_(gram_list, h_sl, al_sl)
+                ld_val, _ = self._marginal_gram_logdet_and_psi(gram_list, self.modes.dtype)
                 marg_nll = float(ld_val)
             return data_nll + prior_nll + marg_nll
 
@@ -1521,6 +1722,7 @@ class PatchMFBD:
         obj_orig = self._total_objective(lam_modes=lam_modes, active_mask=act_mask)
         saved_adr = self.adr_vec
         saved_chr = self.chromatic_defocus
+        saved_sec = self.secondary_defocus
         saved_ever = self._ever_fitted_modes
         saved_act_mask = self._active_mode_mask.copy()
         saved_obj = self.obj.clone()
@@ -1536,6 +1738,8 @@ class PatchMFBD:
         self.adr_vec = (-saved_adr[0], -saved_adr[1])
         if self.fit_chromatic_defocus:
             self.chromatic_defocus = 0.0
+        if self.fit_secondary_defocus:
+            self.secondary_defocus = 0.0
         self._ever_fitted_modes = False
         with torch.no_grad():
             self.modes.zero_()
@@ -1554,6 +1758,7 @@ class PatchMFBD:
         if self._total_objective(lam_modes=lam_modes, active_mask=act_mask) >= obj_orig:
             self.adr_vec = saved_adr
             self.chromatic_defocus = saved_chr
+            self.secondary_defocus = saved_sec
             self._ever_fitted_modes = saved_ever
             self._active_mode_mask = saved_act_mask
             self.obj = saved_obj
@@ -1567,8 +1772,8 @@ class PatchMFBD:
 
     def _chromatic_basin_check(self, adam_steps: int = 35, lr_modes: float = 0.05, lr_shift: float = 0.05,
                                lam_modes: float = 1e-2, max_radial_order: int | None = None):
-        """Test the opposite-sign secondary-spectrum basin `-chromatic_defocus` at current modes."""
-        if not self.fit_chromatic_defocus:
+        """Test opposite-sign primary axial colour / secondary-spectrum basins on centrosymmetric pupils."""
+        if not (self.fit_chromatic_defocus or self.fit_secondary_defocus):
             return
         if max_radial_order is not None and len(self.js) > 0:
             act_np = (self.radial_orders <= int(max_radial_order)).astype(np.float32)
@@ -1578,6 +1783,7 @@ class PatchMFBD:
         best_obj = self._total_objective(lam_modes=lam_modes, active_mask=act_mask)
         best_state = (
             self.chromatic_defocus,
+            self.secondary_defocus,
             self.adr_vec,
             self._ever_fitted_modes,
             self._active_mode_mask.copy(),
@@ -1591,21 +1797,31 @@ class PatchMFBD:
             self.z_dynamic.clone() if self.z_dynamic is not None else None,
         )
         c0 = self.chromatic_defocus
+        s0 = self.secondary_defocus
         even_np = (self.radial_orders % 2) == 0
-        flip_modes_opts = [False, True] if (self.telescope.obstruction_mm == 0.0 and np.any(even_np)) else [False]
-        c_vals = [-c0] if abs(c0) >= 0.15 else [0.6, -0.6]
-        orig_modes = best_state[7]
-        orig_shifts = best_state[8]
-        orig_stat = best_state[9]
-        orig_dyn = best_state[10]
-        orig_z = best_state[11]
-        orig_obj = best_state[4]
-        orig_pyx = best_state[5]
-        orig_pt = best_state[6]
+        flip_modes_opts = [False, True] if np.any(even_np) else [False]
+        if self.fit_chromatic_defocus and self.fit_secondary_defocus:
+            pair_vals = [(-c0 if abs(c0) >= 0.15 else 0.6, -s0 if abs(s0) >= 0.15 else 1.5)]
+            if abs(c0) < 0.15 or abs(s0) < 0.15:
+                pair_vals.append((-0.6 if abs(c0) < 0.15 else -c0, -1.5 if abs(s0) < 0.15 else -s0))
+        elif self.fit_chromatic_defocus:
+            pair_vals = [(-c0, s0)] if abs(c0) >= 0.15 else [(0.6, s0), (-0.6, s0)]
+        else:
+            pair_vals = [(c0, -s0)] if abs(s0) >= 0.15 else [(c0, 1.5), (c0, -1.5)]
 
-        for c_cand in c_vals:
+        orig_modes = best_state[8]
+        orig_shifts = best_state[9]
+        orig_stat = best_state[10]
+        orig_dyn = best_state[11]
+        orig_z = best_state[12]
+        orig_obj = best_state[5]
+        orig_pyx = best_state[6]
+        orig_pt = best_state[7]
+
+        for c_cand, s_cand in pair_vals:
             for flip_ev in flip_modes_opts:
                 self.chromatic_defocus = float(c_cand)
+                self.secondary_defocus = float(s_cand)
                 self.obj = orig_obj.clone()
                 self.point_yx = orig_pyx
                 self._point_template = orig_pt.clone() if orig_pt is not None else None
@@ -1630,7 +1846,7 @@ class PatchMFBD:
                 for _ in range(2):
                     self.fit_wavefronts(n_steps=adam_steps, lr_modes=lr_modes, lr_shift=lr_shift,
                                         lam_modes=lam_modes, fit_modes=True, max_radial_order=max_radial_order,
-                                        lr_adr=0.20)
+                                        lr_adr=0.10)
                     if self.r0_mm is not None:
                         self._twin_basin_check(active_mask=act_mask)
                     self._update_point_flux()
@@ -1639,6 +1855,7 @@ class PatchMFBD:
                     best_obj = cand_obj
                     best_state = (
                         self.chromatic_defocus,
+                        self.secondary_defocus,
                         self.adr_vec,
                         self._ever_fitted_modes,
                         self._active_mode_mask.copy(),
@@ -1652,7 +1869,7 @@ class PatchMFBD:
                         self.z_dynamic.clone() if self.z_dynamic is not None else None,
                     )
 
-        (self.chromatic_defocus, self.adr_vec, self._ever_fitted_modes, self._active_mode_mask,
+        (self.chromatic_defocus, self.secondary_defocus, self.adr_vec, self._ever_fitted_modes, self._active_mode_mask,
          self.obj, self.point_yx, self._point_template, self.modes, self.shifts,
          self.modes_static, self.modes_dynamic, self.z_dynamic) = best_state
 
@@ -1698,14 +1915,18 @@ class PatchMFBD:
                 has_active = len(self.js) > 0
 
             do_modes = bool(fit_modes and has_active)
+            act_orders = self.radial_orders if max_radial_order is None else self.radial_orders[self.radial_orders <= int(max_radial_order)]
+            all_active_even = bool(act_orders.size > 0 and np.all((act_orders % 2) == 0))
             modes_init = self.modes.clone()
-            if (do_modes and self.telescope.obstruction_mm == 0.0
-                    and not self._ever_fitted_modes and float(self.modes.abs().max()) == 0.0):
+            seeded_origin = False
+            if (do_modes and not self._ever_fitted_modes and float(self.modes.abs().max()) == 0.0
+                    and (all_active_even or self.object_mode == 'point')):
                 dyn_seed, _ = _zero_mean_mode_seed(self.K, len(self.js), scale=1e-3)
                 m_seed = dyn_seed.to(dtype=modes_init.dtype, device=self.device)
                 if active_mask is not None:
                     m_seed = m_seed * active_mask[None, :]
                 modes_init = modes_init + m_seed
+                seeded_origin = True
             modes = modes_init.requires_grad_(do_modes)
             shifts = self.shifts.clone().requires_grad_(True)
             groups = [{'params': [shifts], 'lr': lr_shift}]
@@ -1717,60 +1938,79 @@ class PatchMFBD:
                 adr_param = torch.tensor([av0[0], av0[1]], dtype=self.modes.dtype,
                                          device=self.device, requires_grad=True)
                 groups.append({'params': [adr_param], 'lr': lr_adr})
-            do_chr = (
-                self.fit_chromatic_defocus
-                and do_modes
-                and (max_radial_order is None or int(max_radial_order) >= 3 or self.telescope.obstruction_mm != 0.0)
-            )
+            has_odd_gauge = max_radial_order is None or int(max_radial_order) >= 3 or not np.any((self.radial_orders % 2) == 0)
+            do_chr = self.fit_chromatic_defocus and do_modes and has_odd_gauge
             chr_param = None
             if do_chr:
                 chr_param = torch.tensor(self.chromatic_defocus, dtype=self.modes.dtype,
                                          device=self.device, requires_grad=True)
                 groups.append({'params': [chr_param], 'lr': 2.5 * lr_adr})
+            do_sec = self.fit_secondary_defocus and do_modes and has_odd_gauge
+            sec_param = None
+            if do_sec:
+                sec_param = torch.tensor(self.secondary_defocus, dtype=self.modes.dtype,
+                                         device=self.device, requires_grad=True)
+                groups.append({'params': [sec_param], 'lr': 6.0 * lr_adr})
 
             opt = torch.optim.Adam(groups)
             O = torch.fft.fft2(self.obj)
             w_modes = self._mode_l2_weights[None, :]
             mask_scale = 2304.0 * float(self.masks.sum(dim=0).mean())
             use_marg = bool(self.marginal and do_modes)
+            cdtype_m = torch.complex64 if modes.dtype == torch.float32 else torch.complex128
             total = 0.0
-            for _ in range(n_steps):
+            for step_i in range(n_steps):
                 opt.zero_grad()
                 total = 0.0
                 if use_marg:
                     with torch.no_grad():
-                        S_acc = torch.zeros((self.C, self.Nf, self.Nf), dtype=modes.dtype, device=self.device)
+                        gram_list = self._init_alias_gram(cdtype_m, self.device)
                         av_det = adr_param.detach() if adr_param is not None else None
                         chr_det = chr_param.detach() if chr_param is not None else None
+                        sec_det = sec_param.detach() if sec_param is not None else None
                         for sl in self._chunks():
                             m_det = (
                                 (modes.detach()[sl] * active_mask[None, :])
                                 if active_mask is not None else modes.detach()[sl]
                             )
-                            h_det = self.otf(m_det, shifts.detach()[sl], adr_vec=av_det, chromatic_defocus=chr_det)
+                            h_det = self.otf(m_det, shifts.detach()[sl], adr_vec=av_det,
+                                             chromatic_defocus=chr_det, secondary_defocus=sec_det)
                             al_det = self._slice_alpha(sl, None, h_det.real.dtype)
-                            S_acc = S_acc + (al_det ** 2 * (h_det.abs() ** 2)).sum(0)
-                        ld_val, G_S = self._marginal_logdet_and_grad(S_acc)
+                            self._accum_alias_gram_(gram_list, h_det, al_det)
+                        ld_val, psi_list = self._marginal_gram_logdet_and_psi(gram_list, modes.dtype)
 
                 for s in self._chunks():
                     m_s = (modes[s] * active_mask[None, :]) if (active_mask is not None and do_modes) else modes[s]
                     prior_s = 0.5 * lam_modes * mask_scale * (w_modes * (m_s ** 2)).sum()
                     if use_marg:
-                        h_s = self.otf(m_s, shifts[s], adr_vec=adr_param, chromatic_defocus=chr_param)
+                        h_s = self.otf(m_s, shifts[s], adr_vec=adr_param,
+                                       chromatic_defocus=chr_param, secondary_defocus=sec_param)
                         res_s = self._residual_loss(s, m_s, shifts[s], O, adr_vec=adr_param,
-                                                    chromatic_defocus=chr_param, h_precomp=h_s)
+                                                    chromatic_defocus=chr_param, secondary_defocus=sec_param,
+                                                    h_precomp=h_s)
                         al_s = self._slice_alpha(s, None, h_s.real.dtype)
-                        surr_s = (G_S[None] * (al_s ** 2 * (h_s.abs() ** 2))).sum()
+                        surr_s = self._alias_gram_surrogate(psi_list, h_s, al_s)
                         loss = (res_s + surr_s + prior_s) / self.n_obs
                         loss.backward()
                         total += float((res_s.detach() + prior_s.detach()) / self.n_obs)
                     else:
                         loss = (self._residual_loss(s, m_s, shifts[s], O, adr_vec=adr_param,
-                                                    chromatic_defocus=chr_param) + prior_s) / self.n_obs
+                                                    chromatic_defocus=chr_param, secondary_defocus=sec_param)
+                                + prior_s) / self.n_obs
                         loss.backward()
                         total += float(loss.detach())
                 if use_marg:
                     total += float(ld_val) / self.n_obs
+                if (step_i == 0 and do_modes and not seeded_origin and not self._ever_fitted_modes
+                        and modes.grad is not None and float(modes.grad.abs().max()) < 1e-9):
+                    with torch.no_grad():
+                        dyn_seed, _ = _zero_mean_mode_seed(self.K, len(self.js), scale=1e-3)
+                        m_seed = dyn_seed.to(dtype=modes.dtype, device=self.device)
+                        if active_mask is not None:
+                            m_seed = m_seed * active_mask[None, :]
+                        modes.add_(m_seed)
+                    seeded_origin = True
+                    continue
                 opt.step()
                 if pin_mean_shift:
                     with torch.no_grad():
@@ -1798,6 +2038,8 @@ class PatchMFBD:
                 self.adr_vec = (float(av_out[0]), float(av_out[1]))
             if chr_param is not None:
                 self.chromatic_defocus = float(chr_param.detach().cpu().item())
+            if sec_param is not None:
+                self.secondary_defocus = float(sec_param.detach().cpu().item())
             return total
 
         # Cholesky-whitened Noll (1976) + static/dynamic + temporal prior outside _chunks() (rule M2)
@@ -1814,8 +2056,7 @@ class PatchMFBD:
 
         z_init = self.z_dynamic.clone()
         a_stat_init = self.modes_static.clone()
-        if (do_modes and self.telescope.obstruction_mm == 0.0
-                and not self._ever_fitted_modes and float(self.modes.abs().max()) == 0.0):
+        if do_modes and not self._ever_fitted_modes and float(self.modes.abs().max()) == 0.0:
             dyn_seed, stat_signs = _zero_mean_mode_seed(self.K, len(self.js), scale=1e-3)
             m_seed = dyn_seed.to(dtype=z_init.dtype, device=self.device) * active_mask[None, :]
             z_init = z_init + (m_seed @ self.L_noll_inv.T) * active_mask[None, :]
@@ -1836,38 +2077,44 @@ class PatchMFBD:
             adr_param = torch.tensor([av0[0], av0[1]], dtype=self.z_dynamic.dtype,
                                      device=self.device, requires_grad=True)
             groups.append({'params': [adr_param], 'lr': lr_adr})
-        do_chr = (
-            self.fit_chromatic_defocus
-            and do_modes
-            and (max_radial_order is None or int(max_radial_order) >= 3 or self.telescope.obstruction_mm != 0.0)
-        )
+        has_odd_gauge = max_radial_order is None or int(max_radial_order) >= 3 or not np.any((self.radial_orders % 2) == 0)
+        do_chr = self.fit_chromatic_defocus and do_modes and has_odd_gauge
         chr_param = None
         if do_chr:
             chr_param = torch.tensor(self.chromatic_defocus, dtype=self.z_dynamic.dtype,
                                      device=self.device, requires_grad=True)
             groups.append({'params': [chr_param], 'lr': 2.5 * lr_adr})
+        do_sec = self.fit_secondary_defocus and do_modes and has_odd_gauge
+        sec_param = None
+        if do_sec:
+            sec_param = torch.tensor(self.secondary_defocus, dtype=self.z_dynamic.dtype,
+                                     device=self.device, requires_grad=True)
+            groups.append({'params': [sec_param], 'lr': 6.0 * lr_adr})
 
         opt = torch.optim.Adam(groups)
         O = torch.fft.fft2(self.obj)
         L_noll = self.L_noll
         use_marg = bool(self.marginal and do_modes)
+        cdtype_z = torch.complex64 if z_dyn.dtype == torch.float32 else torch.complex128
         total = 0.0
         for _ in range(n_steps):
             opt.zero_grad()
             total = 0.0
             if use_marg:
                 with torch.no_grad():
-                    S_acc = torch.zeros((self.C, self.Nf, self.Nf), dtype=z_dyn.dtype, device=self.device)
+                    gram_list = self._init_alias_gram(cdtype_z, self.device)
                     av_det = adr_param.detach() if adr_param is not None else None
                     chr_det = chr_param.detach() if chr_param is not None else None
+                    sec_det = sec_param.detach() if sec_param is not None else None
                     a_eff_det = a_stat.detach() * active_mask
                     for sl in self._chunks():
                         z_det = z_dyn.detach()[sl] * active_mask[None, :]
                         m_det = z_det @ L_noll.T + a_eff_det[None, :]
-                        h_det = self.otf(m_det, shifts.detach()[sl], adr_vec=av_det, chromatic_defocus=chr_det)
+                        h_det = self.otf(m_det, shifts.detach()[sl], adr_vec=av_det,
+                                         chromatic_defocus=chr_det, secondary_defocus=sec_det)
                         al_det = self._slice_alpha(sl, None, h_det.real.dtype)
-                        S_acc = S_acc + (al_det ** 2 * (h_det.abs() ** 2)).sum(0)
-                    ld_val, G_S = self._marginal_logdet_and_grad(S_acc)
+                        self._accum_alias_gram_(gram_list, h_det, al_det)
+                    ld_val, psi_list = self._marginal_gram_logdet_and_psi(gram_list, z_dyn.dtype)
 
             for s in self._chunks():
                 if do_modes:
@@ -1877,17 +2124,20 @@ class PatchMFBD:
                 else:
                     m_s = self.modes[s]
                 if use_marg:
-                    h_s = self.otf(m_s, shifts[s], adr_vec=adr_param, chromatic_defocus=chr_param)
+                    h_s = self.otf(m_s, shifts[s], adr_vec=adr_param,
+                                   chromatic_defocus=chr_param, secondary_defocus=sec_param)
                     res_s = self._residual_loss(s, m_s, shifts[s], O, adr_vec=adr_param,
-                                                chromatic_defocus=chr_param, h_precomp=h_s)
+                                                chromatic_defocus=chr_param, secondary_defocus=sec_param,
+                                                h_precomp=h_s)
                     al_s = self._slice_alpha(s, None, h_s.real.dtype)
-                    surr_s = (G_S[None] * (al_s ** 2 * (h_s.abs() ** 2))).sum()
+                    surr_s = self._alias_gram_surrogate(psi_list, h_s, al_s)
                     chunk_loss = (res_s + surr_s) / self.n_obs
                     chunk_loss.backward()
                     total += float(res_s.detach()) / self.n_obs
                 else:
                     chunk_loss = self._residual_loss(
-                        s, m_s, shifts[s], O, adr_vec=adr_param, chromatic_defocus=chr_param
+                        s, m_s, shifts[s], O, adr_vec=adr_param,
+                        chromatic_defocus=chr_param, secondary_defocus=sec_param,
                     ) / self.n_obs
                     chunk_loss.backward()
                     total += float(chunk_loss.detach())
@@ -1932,6 +2182,8 @@ class PatchMFBD:
                 self.adr_vec = (float(av_out[0]), float(av_out[1]))
             if chr_param is not None:
                 self.chromatic_defocus = float(chr_param.detach().cpu().item())
+            if sec_param is not None:
+                self.secondary_defocus = float(sec_param.detach().cpu().item())
         return total
 
     def chi2(self):
@@ -1991,10 +2243,12 @@ class PatchMFBD:
                         torch.float64, w64_dev
                     )
                 c_chr64 = float(self.chromatic_defocus)
+                c_sec64 = float(self.secondary_defocus)
                 has_chr64 = c_chr64 != 0.0
+                has_sec64 = c_sec64 != 0.0
                 z4_fft64 = (
                     self._get_fft_z4(torch.float64, w64_dev)
-                    if (not use_mft and has_chr64 and not (self.js and self.js[0] == 4))
+                    if (not use_mft and (has_chr64 or has_sec64) and not (self.js and self.js[0] == 4))
                     else None
                 )
                 diff_mtf64 = self._diffusion_mtf(fy, fx, torch.float64, w64_dev) if self._has_diffusion else None
@@ -2044,6 +2298,8 @@ class PatchMFBD:
                             phase = opd_sl[:, None] * ps_q
                             if has_chr64:
                                 phase = phase + c_chr64 * (1.0 - ps_q) * z4_0[None, None]
+                            if has_sec64:
+                                phase = phase + c_sec64 * ((1.0 - ps_q) ** 2) * z4_0[None, None]
                             if av is not None:
                                 dn_rc_q = (dn_mat[:, q] * rc_mat[:, q])[None, :, None, None]
                                 phase = phase - adr_pref * dn_rc_q * (av[0] * uy_p + av[1] * ux_p)
@@ -2074,9 +2330,12 @@ class PatchMFBD:
                             w_q = w_mat[:, q]
                             ps_q = p_scale[:, q][None, :, None, None]
                             phase = torch.einsum('kj,cjxy->kcxy', modes64[sl], basis[:, q]) * ps_q
-                            if has_chr64:
+                            if has_chr64 or has_sec64:
                                 z4_q = basis[:, q, 0] if z4_fft64 is None else z4_fft64[:, q]
-                                phase = phase + c_chr64 * (1.0 - ps_q) * z4_q[None]
+                                if has_chr64:
+                                    phase = phase + c_chr64 * (1.0 - ps_q) * z4_q[None]
+                                if has_sec64:
+                                    phase = phase + c_sec64 * ((1.0 - ps_q) ** 2) * z4_q[None]
                             if av is not None:
                                 dn_q = dn_mat[:, q][None, :, None, None]
                                 phase = phase - adr_pref * dn_q * (av[0] * uy + av[1] * ux)
@@ -2179,10 +2438,12 @@ class PatchMFBD:
 
         did_adr_flip_check = False
         did_chr_flip_check = False
-        did_auto_r0_update = False
+        did_early_r0_update = False
+        did_late_r0_update = False
         adr_check_it = shift_only_outer + 1
         chr_check_it = min(n_outer - 1, shift_only_outer + 2)
         auto_r0_it = min(n_outer - 1, shift_only_outer + 2)
+        late_r0_it = max(auto_r0_it + 2, n_outer - 2)
         taper_lr = (self.r0_mm is not None) or (self.object_mode in ('positive', 'point'))
         for it in range(n_outer):
             fit_m = it >= shift_only_outer
@@ -2216,7 +2477,8 @@ class PatchMFBD:
                                           lam_modes=lam_modes, max_radial_order=m_ord)
                     did_adr_flip_check = True
 
-            if fit_m and self.fit_chromatic_defocus and not did_chr_flip_check and it >= chr_check_it:
+            if (fit_m and (self.fit_chromatic_defocus or self.fit_secondary_defocus)
+                    and not did_chr_flip_check and it >= chr_check_it):
                 self._chromatic_basin_check(adam_steps=adam_steps,
                                             lr_modes=lr_modes, lr_shift=lr_shift,
                                             lam_modes=lam_modes, max_radial_order=m_ord)
@@ -2233,18 +2495,25 @@ class PatchMFBD:
             else:
                 self.solve_object(n_iter=cg_iter, mu=mu, p=p)
 
-            if (self.auto_r0 and not did_auto_r0_update and fit_m and self._ever_fitted_modes
-                    and it >= auto_r0_it and self.K >= 4 and any(5 <= j <= 10 for j in self.js)):
-                did_auto_r0_update = True
+            need_early_r0 = not did_early_r0_update and it >= auto_r0_it
+            need_late_r0 = did_early_r0_update and not did_late_r0_update and it >= late_r0_it
+            if (self.auto_r0 and (need_early_r0 or need_late_r0) and fit_m and self._ever_fitted_modes
+                    and self.K >= 4 and any(5 <= j <= 10 for j in self.js)):
                 try:
                     est = self.estimate_r0()
                     r0_est_500 = float(np.clip(float(est['r0_500_mm']), 10.0, 250.0))
                     if math.isfinite(r0_est_500) and r0_est_500 > 0.0:
+                        r0_at_wl = r0_est_500 * ((self.r0_wavelength_nm / 500.0) ** 1.2)
                         with torch.no_grad():
-                            self._set_r0_mm(r0_est_500)
+                            self._set_r0_mm(r0_at_wl)
                             if self.z_dynamic is not None:
                                 self.z_dynamic = self.modes_dynamic @ self.L_noll_inv.T
                                 self.modes = self.modes_dynamic + self.modes_static[None, :]
+                        self.auto_r0_updated = True
+                        if need_early_r0:
+                            did_early_r0_update = True
+                        if it >= late_r0_it:
+                            did_late_r0_update = True
                 except ValueError:
                     pass
 

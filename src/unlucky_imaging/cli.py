@@ -270,9 +270,13 @@ def _add_deconv_args(p, huntsman_defaults: bool = False):
     g.add_argument('--fit-adr', action='store_true',
                    help='jointly fit intra-band atmospheric dispersion vector (point mode only)')
     g.add_argument('--chromatic-defocus', type=_finite_float, default=0.0,
-                   help='refractive secondary-spectrum Z4 coefficient (rad at 1 - lam_ref/lam; default: 0)')
+                   help='primary axial chromatic defocus Z4 coefficient (rad at 1 - lam_ref/lam; default: 0)')
     g.add_argument('--fit-chromatic-defocus', action='store_true',
-                   help='jointly fit refractive chromatic defocus coefficient (point mode only)')
+                   help='jointly fit primary axial chromatic defocus coefficient (point mode only)')
+    g.add_argument('--secondary-defocus', type=_finite_float, default=0.0,
+                   help='folded quadratic secondary-spectrum Z4 coefficient (rad at (1 - lam_ref/lam)^2; default: 0)')
+    g.add_argument('--fit-secondary-defocus', action='store_true',
+                   help='jointly fit folded quadratic secondary-spectrum Z4 coefficient (point mode, M >= 3)')
     g.add_argument('--diffusion-sigma', type=_diffusion_sigma, default=0.0,
                    help='detector charge-diffusion / finite-exposure Gaussian sigma in native px (scalar or per-channel)')
     g.add_argument('--coregister-bayer', action='store_true',
@@ -322,6 +326,8 @@ def _deconv_kwargs(args):
         sys.exit('error: --fit-adr requires --object-mode point')
     if args.fit_chromatic_defocus and args.object_mode != 'point':
         sys.exit('error: --fit-chromatic-defocus requires --object-mode point')
+    if args.fit_secondary_defocus and args.object_mode != 'point':
+        sys.exit('error: --fit-secondary-defocus requires --object-mode point')
     return dict(
         telescope=_telescope(args), wavelengths_nm=args.wavelengths, bandpass=args.bandpass,
         n_wavelengths=args.n_wavelengths, sed=args.sed, adr=args.adr,
@@ -334,6 +340,7 @@ def _deconv_kwargs(args):
         target_cutoff_max_cyc_px=args.target_cutoff_max, pad_target_border=args.pad_target_border,
         tv_weight=args.tv_weight, fit_adr=args.fit_adr,
         chromatic_defocus=args.chromatic_defocus, fit_chromatic_defocus=args.fit_chromatic_defocus,
+        secondary_defocus=args.secondary_defocus, fit_secondary_defocus=args.fit_secondary_defocus,
         diffusion_sigma_px=args.diffusion_sigma, coregister_bayer=args.coregister_bayer,
         block_size=args.block_size,
         n_frames=args.frames, tag=args.tag, patch=args.patch, stride=args.stride, border=args.border,
@@ -406,6 +413,8 @@ def cmd_huntsman(args):
         sys.exit('error: --fit-adr requires --object-mode point')
     if args.fit_chromatic_defocus and args.object_mode != 'point':
         sys.exit('error: --fit-chromatic-defocus requires --object-mode point')
+    if args.fit_secondary_defocus and args.object_mode != 'point':
+        sys.exit('error: --fit-secondary-defocus requires --object-mode point')
     if args.frc and args.object_mode == 'point':
         sys.exit('error: --frc cannot be used with --object-mode point (frozen impulse fixes the spatial spectrum a priori; use --object-mode positive)')
     tel = _telescope(args)
@@ -446,6 +455,8 @@ def cmd_huntsman(args):
             fit_adr=args.fit_adr,
             chromatic_defocus=args.chromatic_defocus,
             fit_chromatic_defocus=args.fit_chromatic_defocus,
+            secondary_defocus=args.secondary_defocus,
+            fit_secondary_defocus=args.fit_secondary_defocus,
             diffusion_sigma_px=args.diffusion_sigma,
             coregister_bayer=args.coregister_bayer,
             patch=args.patch,
@@ -565,7 +576,7 @@ def build_parser():
     p.add_argument('capture', help='FITS cube, FITS frame directory, or .zip archive')
     p.add_argument('-o', '--workdir', required=True, help='output directory')
     p.add_argument('--frc', action='store_true',
-                   help='run speckle-decorrelated block-interleaved FRC (--block-size 25 default)')
+                   help='run speckle-decorrelated block-interleaved FRC (--block-size auto default)')
     _add_prep_args(p)
     _add_telescope_args(p, default_preset='huntsman-200mm')
     _add_deconv_args(p, huntsman_defaults=True)

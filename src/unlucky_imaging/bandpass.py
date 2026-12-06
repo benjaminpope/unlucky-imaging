@@ -163,7 +163,7 @@ def validate_zenith_deg(zenith_deg: float) -> float:
 
 def auto_n_wavelengths(lam_nm, throughput, aperture_mm: float | None = None, zenith_deg: float = 0.0,
                        pressure_hpa: float = 1006.0, temp_c: float = 20.0,
-                       d_over_r0: float | None = None) -> int:
+                       d_over_r0: float | None = None, r0_mm: float | None = None) -> int:
     """Automatic odd quadrature node count M_auto in [1, 31] preventing Airy ringing and ADR beading.
 
     Node count is set by the stricter of two Nyquist-like overlap criteria:
@@ -188,6 +188,11 @@ def auto_n_wavelengths(lam_nm, throughput, aperture_mm: float | None = None, zen
         dr0_val = float(d_over_r0)
         if not math.isfinite(dr0_val) or dr0_val <= 0.0:
             raise ValueError(f'd_over_r0 must be finite and > 0, got {d_over_r0!r}')
+    r0_500_val = None
+    if r0_mm is not None:
+        r0_500_val = float(r0_mm)
+        if not math.isfinite(r0_500_val) or r0_500_val <= 0.0:
+            raise ValueError(f'r0_mm must be finite and > 0, got {r0_mm!r}')
     lam = np.asarray(lam_nm, dtype=np.float64).ravel()
     w_raw = np.maximum(np.asarray(throughput, dtype=np.float64).ravel(), 0.0)
     if lam.size <= 1:
@@ -208,13 +213,18 @@ def auto_n_wavelengths(lam_nm, throughput, aperture_mm: float | None = None, zen
     bw_eff = max(fwhm_hm, 3.0 * std_lam)
     frac_bw = bw_eff / lam_mean
 
+    cdf = np.cumsum(pmf)
+    lam_lo = float(lam[np.searchsorted(cdf, 0.02)])
+    if dr0_val is None and r0_500_val is not None:
+        d_mm = float(aperture_mm) if aperture_mm is not None else 200.0
+        r0_blue_mm = r0_500_val * ((lam_lo / 500.0) ** 1.2)
+        dr0_val = d_mm / r0_blue_mm
+
     n_rings = max(7.25, 0.55 * dr0_val) if (dr0_val is not None and dr0_val > 13.0) else 7.25
     m_bw = 1 if frac_bw < 0.03 else int(math.ceil(2.0 * n_rings * frac_bw)) + 1
 
     m_adr = 1
     if z_deg > 0.0:
-        cdf = np.cumsum(pmf)
-        lam_lo = float(lam[np.searchsorted(cdf, 0.02)])
         lam_hi = float(lam[min(np.searchsorted(cdf, 0.98), lam.size - 1)])
         dn = abs(ciddor_refractivity(lam_lo, pressure_hpa, temp_c)
                  - ciddor_refractivity(lam_hi, pressure_hpa, temp_c))
@@ -274,19 +284,24 @@ class SpectralBand:
     def from_throughput(cls, lam_nm, throughput, n_wavelengths: int | str = 'auto',
                         aperture_mm: float | None = None, zenith_deg: float = 0.0,
                         pressure_hpa: float = 1006.0, temp_c: float = 20.0,
-                        name: str = 'custom', d_over_r0: float | None = None) -> 'SpectralBand':
+                        name: str = 'custom', d_over_r0: float | None = None,
+                        r0_mm: float | None = None) -> 'SpectralBand':
         """Compress a continuous spectral response curve into M Stieltjes wavenumber nodes."""
         if d_over_r0 is not None:
             dr0 = float(d_over_r0)
             if not math.isfinite(dr0) or dr0 <= 0.0:
                 raise ValueError(f'd_over_r0 must be finite and > 0, got {d_over_r0!r}')
+        if r0_mm is not None:
+            r0_v = float(r0_mm)
+            if not math.isfinite(r0_v) or r0_v <= 0.0:
+                raise ValueError(f'r0_mm must be finite and > 0, got {r0_mm!r}')
         if isinstance(n_wavelengths, str):
             if n_wavelengths.strip().lower() != 'auto':
                 n_nodes = int(n_wavelengths)
             else:
                 n_nodes = auto_n_wavelengths(lam_nm, throughput, aperture_mm=aperture_mm,
                                              zenith_deg=zenith_deg, pressure_hpa=pressure_hpa,
-                                             temp_c=temp_c, d_over_r0=d_over_r0)
+                                             temp_c=temp_c, d_over_r0=d_over_r0, r0_mm=r0_mm)
         else:
             n_nodes = int(n_wavelengths)
         lams, wts = stieltjes_wavenumber_quadrature(lam_nm, throughput, n_nodes)
@@ -297,7 +312,8 @@ class SpectralBand:
     def from_file(cls, path, n_wavelengths: int | str = 'auto', sed: str | float | None = None,
                   aperture_mm: float | None = None, zenith_deg: float = 0.0,
                   pressure_hpa: float = 1006.0, temp_c: float = 20.0,
-                  name: str | None = None, d_over_r0: float | None = None) -> 'SpectralBand':
+                  name: str | None = None, d_over_r0: float | None = None,
+                  r0_mm: float | None = None) -> 'SpectralBand':
         """Load a two-column (wavelength_nm, throughput) ASCII or CSV curve."""
         p = pathlib.Path(path)
         rows = []
@@ -322,7 +338,7 @@ class SpectralBand:
             thr = thr * blackbody_photon_sed(lam, sed)
         return cls.from_throughput(lam, thr, n_wavelengths=n_wavelengths, aperture_mm=aperture_mm,
                                    zenith_deg=zenith_deg, pressure_hpa=pressure_hpa, temp_c=temp_c,
-                                   name=name or p.stem, d_over_r0=d_over_r0)
+                                   name=name or p.stem, d_over_r0=d_over_r0, r0_mm=r0_mm)
 
     @property
     def effective_wavelength_nm(self) -> float:
@@ -505,7 +521,8 @@ def preset_bands(name: str, n_wavelengths: int | str = 'auto', sed: str | float 
                  aperture_mm: float | None = None, zenith_deg: float = 0.0,
                  pressure_hpa: float = 1006.0, temp_c: float = 20.0,
                  include_lens: bool = False,
-                 d_over_r0: float | None = None) -> SpectralBand | tuple[SpectralBand, SpectralBand, SpectralBand]:
+                 d_over_r0: float | None = None,
+                 r0_mm: float | None = None) -> SpectralBand | tuple[SpectralBand, SpectralBand, SpectralBand]:
     """Return built-in broadband/narrowband SpectralBand(s).
 
     'bayer_starvis' returns a 3-tuple (band_R, band_G, band_B) for colour Bayer cameras.
@@ -524,7 +541,7 @@ def preset_bands(name: str, n_wavelengths: int | str = 'auto', sed: str | float 
             SpectralBand.from_throughput(lam, ch * lens * src, n_wavelengths=n_wavelengths,
                                          aperture_mm=aperture_mm, zenith_deg=zenith_deg,
                                          pressure_hpa=pressure_hpa, temp_c=temp_c,
-                                         name=f'bayer_starvis_{lbl}', d_over_r0=d_over_r0)
+                                         name=f'bayer_starvis_{lbl}', d_over_r0=d_over_r0, r0_mm=r0_mm)
             for lbl, ch in (('R', r_c), ('G', g_c), ('B', b_c))
         )
 
@@ -535,14 +552,14 @@ def preset_bands(name: str, n_wavelengths: int | str = 'auto', sed: str | float 
         return SpectralBand.from_throughput(lam, filt * qe, n_wavelengths=n_wavelengths,
                                             aperture_mm=aperture_mm, zenith_deg=zenith_deg,
                                             pressure_hpa=pressure_hpa, temp_c=temp_c,
-                                            name=canonical, d_over_r0=d_over_r0)
+                                            name=canonical, d_over_r0=d_over_r0, r0_mm=r0_mm)
     if canonical == 'ir685':
         filt = 0.96 * 0.5 * (1.0 + np.tanh((lam - 685.0) / 4.0))
         filt = np.where(filt < 1e-4 * 0.96, 0.0, filt)
         return SpectralBand.from_throughput(lam, filt * qe, n_wavelengths=n_wavelengths,
                                             aperture_mm=aperture_mm, zenith_deg=zenith_deg,
                                             pressure_hpa=pressure_hpa, temp_c=temp_c,
-                                            name='ir685', d_over_r0=d_over_r0)
+                                            name='ir685', d_over_r0=d_over_r0, r0_mm=r0_mm)
 
     raise ValueError(f'unknown bandpass preset {name!r}; valid presets are { list(PRESET_NAMES) }')
 
@@ -571,13 +588,18 @@ def resolve_bandpass(bandpass=None, wavelengths_nm=None, camera: str = 'bayer',
                      n_wavelengths: int | str = 'auto', sed: str | float = 'solar',
                      aperture_mm: float | None = None, zenith_deg: float = 0.0,
                      pressure_hpa: float = 1006.0, temp_c: float = 20.0,
-                     d_over_r0: float | None = None) -> tuple[SpectralBand, ...]:
+                     d_over_r0: float | None = None,
+                     r0_mm: float | None = None) -> tuple[SpectralBand, ...]:
     """Resolve user-supplied bandpass / wavelengths_nm options into a tuple of C SpectralBand(s)."""
     z_deg = validate_zenith_deg(zenith_deg)
     if d_over_r0 is not None:
         dr0 = float(d_over_r0)
         if not math.isfinite(dr0) or dr0 <= 0.0:
             raise ValueError(f'd_over_r0 must be finite and > 0, got {d_over_r0!r}')
+    if r0_mm is not None:
+        r0_v = float(r0_mm)
+        if not math.isfinite(r0_v) or r0_v <= 0.0:
+            raise ValueError(f'r0_mm must be finite and > 0, got {r0_mm!r}')
     n_ch = 3 if camera == 'bayer' else 1
     if bandpass is not None and wavelengths_nm is not None:
         raise ValueError('give either wavelengths_nm or bandpass, not both')
@@ -604,14 +626,14 @@ def resolve_bandpass(bandpass=None, wavelengths_nm=None, camera: str = 'bayer',
             if key in PRESET_NAMES or key in _PRESET_ALIASES:
                 res = preset_bands(key, n_wavelengths=n_wavelengths, sed=sed, aperture_mm=aperture_mm,
                                    zenith_deg=z_deg, pressure_hpa=pressure_hpa, temp_c=temp_c,
-                                   d_over_r0=d_over_r0)
+                                   d_over_r0=d_over_r0, r0_mm=r0_mm)
                 return res if isinstance(res, tuple) else (res,)
             p = pathlib.Path(bp_str)
             if p.is_file():
                 return (SpectralBand.from_file(p, n_wavelengths=n_wavelengths, sed=sed,
                                                aperture_mm=aperture_mm, zenith_deg=z_deg,
                                                pressure_hpa=pressure_hpa, temp_c=temp_c,
-                                               d_over_r0=d_over_r0),)
+                                               d_over_r0=d_over_r0, r0_mm=r0_mm),)
             raise ValueError(f'unknown bandpass preset or missing file: {spec!r}')
         raise TypeError(f'bandpass must be a SpectralBand, preset/file path, or sequence thereof, '
                         f'got {type(spec).__name__}')

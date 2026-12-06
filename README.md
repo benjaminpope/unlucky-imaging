@@ -188,10 +188,11 @@ frame_k(x) = Σ_c  M_c(x) · [ object_c ⊛ PSF_k,c ⊛ shift(d_k) ](x)  +  nois
   `--pupil-mode mft` (the default in `huntsman`, or `auto`) decouples pupil sampling from the patch
   size $N$ and wavelength $\lambda_q$ via a separable Matrix Fourier Transform (Soummer et al. 2007)
   on a fixed $N_{\mathrm{pup}} \times N_{\mathrm{pup}}$ unit-disk grid (`--n-pupil 64`). Optional
-  refractive secondary-spectrum defocus (`--chromatic-defocus`, `--fit-chromatic-defocus`), isotropic
-  detector charge-diffusion / finite-exposure MTF (`--diffusion-sigma`), and Green-referenced Bayer
-  dispersion co-registration (`--coregister-bayer`) are supported directly in the forward OTF. The
-  wavefront is a physical path difference, so all channels and sub-wavelengths share it with phase
+  primary axial chromatic defocus (`--chromatic-defocus`, `--fit-chromatic-defocus`), folded quadratic
+  secondary spectrum (`--secondary-defocus`, `--fit-secondary-defocus`), isotropic detector
+  charge-diffusion / finite-exposure MTF (`--diffusion-sigma`), and Green-referenced Bayer dispersion
+  co-registration (`--coregister-bayer`) are supported directly in the forward OTF. The wavefront is
+  a physical path difference, so all channels and sub-wavelengths share it with phase
   $\propto 1/\lambda$. This coupling lets the well-sampled green channel help constrain red and blue.
 * `d_k` is a per-frame sub-pixel image shift (the residual from the integer alignment, plus
   seeing-induced image motion). It replaces the Zernike tip/tilt terms. The average shift over all
@@ -215,12 +216,13 @@ The fit alternates between two steps, 14 times by default (`--outer`):
   near and beyond the diffraction limit.
 * **Wavefront step.** With the objects fixed, every frame's Zernike coefficients and shift are
   improved by **Adam** gradient steps through the differentiable PSF model (with a tiny deterministic
-  symmetry-breaking seed at exact zero phase so even Zernike modes never stall on unobstructed
-  pupils). Passing `--marginal` (default in `huntsman`) includes a two-pass chunked, Brillouin-folded
-  Szegő marginal log-determinant $\frac{1}{2}\log\det(A^\top W A + R)$ across sub-pixel and Bayer
-  aliases (Blanco & Mugnier 2011; Asensio Ramos 2026), preventing static lens aberrations from
-  collapsing into the object at low $D/r_0$. Passing `--r0-mm auto` (default in `huntsman`) updates
-  the 500 nm Fried parameter in-place via Schur-complement debiased dynamic Zernike variances.
+  symmetry-breaking seed at exact zero phase so even Zernike modes never stall on centrosymmetric
+  pupils). Passing `--marginal` (default in `huntsman`) includes a two-pass chunked $B \times B$
+  Brillouin-zone alias Gram Szegő marginal log-determinant $\frac{1}{2}\log\det(A^\top W A + R)$
+  across sub-pixel and Bayer aliases (Blanco & Mugnier 2011; Asensio Ramos 2026), preventing static
+  lens aberrations from collapsing into the object at low $D/r_0$. Passing `--r0-mm auto` (default in
+  `huntsman`) updates the 500 nm Fried parameter in-place via Schur-complement debiased dynamic
+  Zernike variances.
 * The first 3 outer iterations fit only the shifts. Registration comes first; otherwise the blurry
   starting object lets the wavefronts absorb image motion and the fit stalls.
 * The object starts from the plain average of the frames (missing color pixels filled in), not
@@ -266,7 +268,7 @@ real detail, near 0 where noise dominates. Alongside the conventional 1/7 thresh
 2·FRC/(1+FRC) curve, `frc.csv`, `frc.json`, and `frc.png` report the 2-D Hann-corrected
 (`ENBW = 2.25`) $3\sigma$ white-noise envelope (`noise_3sigma`) and the van Heel & Schatz (2005)
 half-bit threshold (`half_bit`, `f_half_bit`), with each channel's diffraction cutoff marked. When
-super-resolving past the $1.0\,\mathrm{cycles/px}$ detector boxcar MTF null ($s > 1$, $c_{\mathrm{eff}} > 1.05$),
+super-resolving past the $1.0\,\mathrm{cycles/px}$ detector boxcar MTF null ($s > 1$, $c(\lambda_{\min}) > 1.05$),
 `frc.json` also records `frc_post_null_max` and `f_diagonal_half_bit` across the post-null passband.
 
 ---
@@ -315,7 +317,8 @@ super-resolving past the $1.0\,\mathrm{cycles/px}$ detector boxcar MTF null ($s 
 | `--target-cutoff-max` | off | optional upper spatial-frequency cap (cycles per native pixel) on the ideal target OTF |
 | `--pad-target-border` / `--no-pad-target-border` | off (`--pad-target-border` in `huntsman`) | reflect-pad the interior object across `--border` before applying the ideal `target_otf` filter |
 | `--tv-weight` | `0` | isotropic open-boundary (Neumann) Huber total-variation weight in `positive` ADMM mode |
-| `--chromatic-defocus`, `--fit-chromatic-defocus` | `0`, off | refractive secondary-spectrum $Z_4$ coefficient $c_{\mathrm{chr}}(1 - \lambda_{\mathrm{ref}}/\lambda)$ in radians, and joint point-mode calibration flag |
+| `--chromatic-defocus`, `--fit-chromatic-defocus` | `0`, off | primary axial chromatic defocus $Z_4$ coefficient $c_{\mathrm{chr}}(1 - \lambda_{\mathrm{ref}}/\lambda)$ in radians, and joint point-mode calibration flag |
+| `--secondary-defocus`, `--fit-secondary-defocus` | `0`, off | folded quadratic secondary-spectrum $Z_4$ coefficient $c_{\mathrm{sec}}(1 - \lambda_{\mathrm{ref}}/\lambda)^2$ in radians, and joint point-mode calibration flag ($M \ge 3$) |
 | `--diffusion-sigma` | `0` | detector charge-diffusion / finite-exposure Gaussian MTF standard deviation in native pixels (scalar or comma-separated per channel) |
 | `--coregister-bayer` | off | reference all Bayer R/G/B dispersion shifts to Green $\bar{n}_G$ so channel objects remain co-registered during deconvolution |
 | `--block-size` | `1` (`auto` in `huntsman`) | contiguous frame block size (`auto` sizes $\sim 0.10\,\mathrm{s}$ from frame timestamps, clamped to $\le N_{\mathrm{frames}}/2$) for speckle-decorrelated even/odd FRC splits |
