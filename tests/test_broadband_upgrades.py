@@ -1084,3 +1084,129 @@ def test_beam_shear_d_over_r0_quadrature_cadence_auto_block_and_post_null_frc(tm
                             out_dir=tmp_path, plot=False, log=lambda *_: None)
     assert 'f_diagonal_half_bit' in sp_res['channels']['mono']  # gated on cut_max (1.85 > 1.05), not cut (0.98)!
     assert sp_res['channels']['mono']['f_diagonal_half_bit'] < 1.50
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason='MPS unavailable')
+def test_mps_marginal_mft_auto_r0_positive_and_bayer():
+    rng = np.random.default_rng(20261207)
+
+    # (a) Mono positive + MFT + marginal + auto-r0 + photometry + Tobit floor + diffusion + TV + pad_border
+    k_h, n_h, s_h = 8, 16, 2
+    nf_h = n_h * s_h
+    yf, xf = np.mgrid[0:nf_h, 0:nf_h]
+    obj_true_h = (
+        180.0 * np.exp(-0.5 * (((yf - 16.0) ** 2 + (xf - 14.5) ** 2) / (1.8 ** 2)))
+        + 110.0 * np.exp(-0.5 * (((yf - 16.4) ** 2 + (xf - 19.5) ** 2) / (1.8 ** 2)))
+    ).astype(np.float32)[None]
+    masks_h = np.ones((1, n_h, n_h), dtype=np.float32)
+    tel_h = Telescope.huntsman_200mm()
+    bands_h = preset_bands('sloan_r', n_wavelengths=3)
+    sim_h = PatchMFBD(
+        np.zeros((k_h, n_h, n_h), np.float32), masks_h, tel_h, bands=bands_h,
+        j_max=10, border=2, oversample=s_h, pupil_mode='mft', n_pupil=48,
+        diffusion_sigma_px=0.05, device='cpu',
+    )
+    L_h = noll_cholesky(sim_h.js, d_over_r0=4.5)
+    m_h = torch.tensor(rng.standard_normal((k_h, len(sim_h.js))) @ L_h.T, dtype=torch.float32)
+    sh_h = torch.tensor(rng.normal(0.0, 0.3, size=(k_h, 2)), dtype=torch.float32)
+    with torch.no_grad():
+        conv_h = torch.fft.ifft2(sim_h.otf(m_h, sh_h) * torch.fft.fft2(torch.tensor(obj_true_h))[None]).real
+        nat_h = sim_h._bin_to_native(conv_h)[:, 0].numpy()
+    frames_h = np.maximum(-0.5, nat_h + rng.normal(0.0, 0.6, size=nat_h.shape)).astype(np.float32)
+
+    dec_h = PatchMFBD(
+        frames_h, masks_h, tel_h, bands=bands_h,
+        j_max=10, border=2, oversample=s_h,
+        object_mode='positive', pupil_mode='mft', n_pupil=48,
+        marginal=True, r0_mm='auto', fit_photometry=True,
+        floor_dn=-0.5, diffusion_sigma_px=0.05,
+        sigma_map=torch.full((k_h, n_h, n_h), 0.6, dtype=torch.float64),
+        device='mps',
+    )
+    hist_h = dec_h.run(
+        n_outer=4, cg_iter=8, adam_steps=10, shift_only_outer=1,
+        n_outer_admm=5, tv_weight=0.02,
+    )
+    assert len(hist_h) == 5
+    assert all(math.isfinite(v) for v in hist_h)
+    assert dec_h.obj.device.type == 'mps'
+    assert dec_h.auto_r0_updated is True
+    assert float(dec_h.obj.min()) >= 0.0
+    tgt_h = dec_h.target_image(pad_border=True)
+    assert tgt_h.device.type == 'mps'
+    assert torch.isfinite(tgt_h).all()
+
+    # Direct MPS-vs-CPU parity on _marginal_gram_logdet_and_psi for both b_sz == 1 (s=1) and b_sz > 1 (s=2)
+    for s_chk, tel_chk in ((1, Telescope(235.0, 85.0, 0.22)), (2, tel_h)):
+        dec_m = PatchMFBD(
+            frames_h, masks_h, tel_chk, bands=bands_h,
+            j_max=8, border=2, oversample=s_chk,
+            object_mode='positive', pupil_mode='mft', n_pupil=48,
+            marginal=True, device='mps',
+        )
+        dec_c = PatchMFBD(
+            frames_h, masks_h, tel_chk, bands=bands_h,
+            j_max=8, border=2, oversample=s_chk,
+            object_mode='positive', pupil_mode='mft', n_pupil=48,
+            marginal=True, device='cpu',
+        )
+        for d in (dec_m, dec_c):
+            d._last_mu = 1e-3
+            d._last_p = 4.0
+            d._last_tv_weight = 0.02
+        m_np = rng.normal(0.0, 0.3, size=(k_h, len(dec_m.js))).astype(np.float32)
+        sh_np = rng.normal(0.0, 0.25, size=(k_h, 2)).astype(np.float32)
+        al_m = torch.ones((k_h, 1, 1, 1), dtype=torch.float32, device='mps')
+        al_c = torch.ones((k_h, 1, 1, 1), dtype=torch.float32, device='cpu')
+        g_m = dec_m._init_alias_gram(torch.complex64, torch.device('mps'))
+        g_c = dec_c._init_alias_gram(torch.complex64, torch.device('cpu'))
+        dec_m._accum_alias_gram_(g_m, dec_m.otf(torch.tensor(m_np, device='mps'), torch.tensor(sh_np, device='mps')), al_m)
+        dec_c._accum_alias_gram_(g_c, dec_c.otf(torch.tensor(m_np), torch.tensor(sh_np)), al_c)
+        ld_m, psi_m = dec_m._marginal_gram_logdet_and_psi(g_m, torch.float32)
+        ld_c, psi_c = dec_c._marginal_gram_logdet_and_psi(g_c, torch.float32)
+        assert ld_m.device.type == 'mps' and ld_m.dtype == torch.float32
+        assert psi_m[0].device.type == 'mps' and psi_m[0].dtype == torch.complex64
+        assert abs(float(ld_m.cpu()) - float(ld_c)) / max(abs(float(ld_c)), 1e-12) < 5e-4
+        assert float(torch.linalg.norm(psi_m[0].cpu() - psi_c[0]) / torch.linalg.norm(psi_c[0])) < 5e-4
+
+    # (b) Bayer C=3 + coregister_bayer + MFT + marginal + auto-r0 + sky-offset photometry on MPS
+    k_b, n_b = 8, 16
+    tel_b = Telescope(235.0, 85.0, 0.22)
+    bands_b = preset_bands('bayer_starvis', n_wavelengths=3)
+    masks_b = channel_masks('RGGB', (n_b, n_b))
+    yb, xb = np.mgrid[0:n_b, 0:n_b]
+    obj_true_b = np.stack([
+        140.0 * np.exp(-0.5 * (((yb - 8.0) ** 2 + (xb - 8.0) ** 2) / (2.0 ** 2))),
+        160.0 * np.exp(-0.5 * (((yb - 8.0) ** 2 + (xb - 8.0) ** 2) / (2.0 ** 2))),
+        110.0 * np.exp(-0.5 * (((yb - 8.0) ** 2 + (xb - 8.0) ** 2) / (2.0 ** 2))),
+    ]).astype(np.float32)
+    sim_b = PatchMFBD(
+        np.zeros((k_b, n_b, n_b), np.float32), masks_b, tel_b, bands=bands_b,
+        j_max=10, border=2, oversample=1, adr_vec=(0.5, -0.3),
+        coregister_bayer=True, pupil_mode='mft', n_pupil=48, device='cpu',
+    )
+    L_b = noll_cholesky(sim_b.js, d_over_r0=4.0)
+    m_b = torch.tensor(rng.standard_normal((k_b, len(sim_b.js))) @ L_b.T, dtype=torch.float32)
+    sh_b = torch.tensor(rng.normal(0.0, 0.25, size=(k_b, 2)), dtype=torch.float32)
+    with torch.no_grad():
+        c_b = torch.fft.ifft2(sim_b.otf(m_b, sh_b) * torch.fft.fft2(torch.tensor(obj_true_b))[None]).real
+        raw_b = (sim_b.masks[None] * c_b).sum(1).numpy()
+    frames_b = (raw_b + 10.0 + rng.normal(0.0, 0.6, size=raw_b.shape)).astype(np.float32)
+
+    dec_b = PatchMFBD(
+        frames_b, masks_b, tel_b, bands=bands_b,
+        j_max=10, border=2, oversample=1,
+        adr_vec=(0.5, -0.3), coregister_bayer=True,
+        pupil_mode='mft', n_pupil=48,
+        marginal=True, r0_mm='auto', fit_photometry=True,
+        device='mps',
+    )
+    hist_b = dec_b.run(n_outer=4, cg_iter=8, adam_steps=10, shift_only_outer=1)
+    assert len(hist_b) == 5
+    assert all(math.isfinite(v) for v in hist_b)
+    assert dec_b.obj.shape[0] == 3
+    assert dec_b.obj.device.type == 'mps'
+    assert dec_b.auto_r0_updated is True
+    tgt_b = dec_b.target_image(pad_border=True)
+    assert tgt_b.device.type == 'mps'
+    assert torch.isfinite(tgt_b).all()
