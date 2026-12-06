@@ -230,10 +230,30 @@ def compare_halves(even_npz, odd_npz, out_dir=None, key='object', threshold=1.0 
         curves[name] = (fr, full)
         f_half, f_full = crossing(freq, fr, threshold), crossing(freq, full, threshold)
         f_half_bit = crossing(freq, fr, half_bit)
-        summary['channels'][name] = dict(cutoff=float(cut[c]), cutoff_max=float(cut_max[c]),
-                                         f_half=f_half, f_full=f_full, f_half_bit=f_half_bit,
-                                         f_half_over_cutoff=f_half / cut[c], f_full_over_cutoff=f_full / cut[c],
-                                         f_half_bit_over_cutoff=f_half_bit / cut[c])
+        ch_entry = dict(cutoff=float(cut[c]), cutoff_max=float(cut_max[c]),
+                        f_half=f_half, f_full=f_full, f_half_bit=f_half_bit,
+                        f_half_over_cutoff=f_half / cut[c], f_full_over_cutoff=f_full / cut[c],
+                        f_half_bit_over_cutoff=f_half_bit / cut[c])
+        if s > 1 and float(cut[c]) > 1.05:
+            c_sm = np.convolve(np.pad(fr, 1, mode='edge'), np.ones(3) / 3.0, mode='valid')
+            sel_post = (freq >= 1.05) & (freq <= min(math.sqrt(2.0), float(cut[c])))
+            ch_entry['frc_post_null_max'] = float(np.max(c_sm[sel_post])) if np.any(sel_post) else float('nan')
+            sel_diag = np.nonzero((freq > 1.05) & (freq <= float(cut_max[c])) & (c_sm >= half_bit))[0]
+            if sel_diag.size == 0:
+                ch_entry['f_diagonal_half_bit'] = float('nan')
+            else:
+                i_hi = int(sel_diag[-1])
+                if i_hi + 1 < len(freq) and freq[i_hi + 1] <= float(cut_max[c]) and c_sm[i_hi + 1] < half_bit[i_hi + 1]:
+                    d0 = float(c_sm[i_hi] - half_bit[i_hi])
+                    d1 = float(c_sm[i_hi + 1] - half_bit[i_hi + 1])
+                    if np.isfinite(d0) and np.isfinite(d1) and abs(d0 - d1) >= 1e-30:
+                        f_diag = float(freq[i_hi] + d0 / (d0 - d1) * (freq[i_hi + 1] - freq[i_hi]))
+                    else:
+                        f_diag = float(freq[i_hi])
+                else:
+                    f_diag = float(freq[i_hi])
+                ch_entry['f_diagonal_half_bit'] = f_diag
+        summary['channels'][name] = ch_entry
         extra_cut = f', c(lambda_min)={cut_max[c]:.3f}' if abs(cut_max[c] - cut[c]) > 1e-6 else ''
         log(f'{name}: FRC = {threshold:.3f} at {f_half:.3f} cycles/px ({f_half / cut[c]:.2f} c_eff{extra_cut}) '
             f'for the halves, {f_full:.3f} cycles/px ({f_full / cut[c]:.2f} c_eff) expected for all frames')
