@@ -86,6 +86,21 @@ def _to_wls_f64(t: torch.Tensor) -> torch.Tensor:
     return t.cpu().to(torch.float64) if t.device.type == 'mps' else t.to(torch.float64)
 
 
+def _to_dev_dtype(t: torch.Tensor, dtype: torch.dtype, dev: torch.device) -> torch.Tensor:
+    """Convert tensor to `(dtype, dev)` safely across MPS (never casting Double/ComplexDouble on MPS)."""
+    if dev.type == 'mps':
+        if t.dtype != dtype:
+            t = t.to(dtype=dtype)
+        if t.device != dev:
+            t = t.to(device=dev)
+        return t
+    if t.device != dev:
+        t = t.to(device=dev)
+    if t.dtype != dtype:
+        t = t.to(dtype=dtype)
+    return t
+
+
 def _log_ndtr(z: torch.Tensor) -> torch.Tensor:
     """Differentiable log(Phi(z)) supporting CPU, CUDA (float32/float64), and Apple-silicon MPS."""
     if z.device.type != 'mps':
@@ -510,7 +525,7 @@ class PatchMFBD:
                 obs_mask = (self.masks[None] * interior[None, None]).expand(self.K, self.C, N, N).clone()
 
             if sigma_map is not None:
-                sig_in = (sigma_map.detach().to(dtype=torch.float32, device=dev)
+                sig_in = (_to_dev_dtype(sigma_map.detach(), torch.float32, dev)
                           if torch.is_tensor(sigma_map)
                           else torch.as_tensor(np.asarray(sigma_map, np.float32), dtype=torch.float32, device=dev))
                 if not torch.isfinite(sig_in).all() or float(sig_in.min()) <= 0.0:
@@ -978,7 +993,7 @@ class PatchMFBD:
         dev_out = self.device if target_device is None else target_device
         if rdtype == torch.float64:
             return torch.as_tensor(self._floor_np[sl], dtype=torch.float64, device=dev_out)[:, None, None, None]
-        return self._floor_t[sl].to(device=dev_out, dtype=rdtype)[:, None, None, None]
+        return _to_dev_dtype(self._floor_t[sl], rdtype, dev_out)[:, None, None, None]
 
     def otf(self, modes, shifts, adr_vec=None, chromatic_defocus=None, secondary_defocus=None):
         """Polychromatic + intra-band ADR OTFs including shift ramp & diffusion MTF, (k, C, Nf, Nf) complex."""
@@ -1197,7 +1212,7 @@ class PatchMFBD:
                 else:
                     delta_b = b_mean
                 new_b = new_b - delta_b
-                b_transfer = delta_b[0, :, None, None].to(dtype=self.obj.dtype, device=self.device)
+                b_transfer = _to_dev_dtype(delta_b[0, :, None, None], self.obj.dtype, self.device)
                 self.obj = self.obj + b_transfer
                 if self.object_mode == 'positive':
                     self.obj = torch.clamp(self.obj, min=0.0)
@@ -1527,25 +1542,25 @@ class PatchMFBD:
         s = self.oversample
         Nf = self.Nf
         f_int = ((N - 2 * self.border) / N) ** 2 if self.border > 0 else 1.0
-        wbar = self._mean_weight_per_channel().to(dtype=rdtype, device=dev)
+        wbar = _to_dev_dtype(self._mean_weight_per_channel(), rdtype, dev)
         w_int = wbar / max(f_int, 1e-12)
         f_eff = f_int
         if self.object_mode == 'positive':
             # Laplace marginalization on the KKT active cone {o_int > 0}: zero-clamped sky pixels are fixed
             bf = self.border * s
             o_in = self.obj.detach()[:, bf:Nf - bf, bf:Nf - bf] if bf > 0 else self.obj.detach()
-            supp = max(float((o_in > 0.0).to(torch.float64).mean()), 1.0 / max(o_in.numel(), 1))
+            supp = max(float((o_in > 0.0).to(torch.float32).mean()), 1.0 / max(o_in.numel(), 1))
             f_eff = f_int * supp
         inv_s2 = 1.0 / float(s * s)
-        obj_pow = self._obj_power.to(dtype=rdtype, device=dev)
-        rho = self.rho.to(dtype=rdtype, device=dev)
+        obj_pow = _to_dev_dtype(self._obj_power, rdtype, dev)
+        rho = _to_dev_dtype(self.rho, rdtype, dev)
         reg_c = (float(self._last_mu) * 1500.0 * inv_s2 / obj_pow)[:, None, None] * (rho ** float(self._last_p))
         if self.object_mode == 'positive' and float(self._last_tv_weight) > 0.0:
             sig_o = torch.sqrt(obj_pow)[:, None, None]
             tv_eff = (30.0 * float(self._last_tv_weight) / s) / sig_o
             delta_fine = (0.05 / s) * sig_o
             eps_tv = (1e-12 * sig_o) ** 2
-            z_pos = torch.clamp(self.obj.detach().to(dtype=rdtype, device=dev), min=0.0)
+            z_pos = torch.clamp(_to_dev_dtype(self.obj.detach(), rdtype, dev), min=0.0)
             gy, gx = _grad_open_2d(z_pos)
             gnorm = torch.sqrt(gy * gy + gx * gx + eps_tv)
             w_tv = tv_eff / torch.maximum(gnorm, delta_fine)
@@ -1555,7 +1570,7 @@ class PatchMFBD:
 
         reg_safe = reg_c.clone()
         reg_safe[:, 0, 0] = 1.0
-        mbox_sq = self.mbox_sq.to(dtype=rdtype, device=dev)
+        mbox_sq = _to_dev_dtype(self.mbox_sq, rdtype, dev)
         g_mult = (w_int[:, None, None] * inv_s2) * mbox_sq[None] / reg_safe
         g_mult[:, 0, 0] = 0.0
         return f_eff, g_mult
@@ -1602,13 +1617,13 @@ class PatchMFBD:
         psi_list: list[torch.Tensor] = []
         for c in range(self.C):
             m_cfa = float(self.masks[c].mean())
-            sig64 = gram_list[c].to(device=gram_dev, dtype=torch.complex128)
+            sig64 = _to_dev_dtype(gram_list[c], torch.complex128, gram_dev)
             g_blk = torch.clamp(_pack_alias_blocks(g_mult[c], s, N, m_cfa), min=0.0)
             b_sz = sig64.shape[-1]
             if b_sz == 1:
                 tau = g_blk[:, 0] * sig64[:, 0, 0].real
                 ld_total = ld_total + 0.5 * f_int * torch.log1p(tau).sum()
-                psi_1 = ((0.5 * f_int * g_blk[:, 0]) / (1.0 + tau)).to(dtype=cdtype, device=dev)[:, None, None]
+                psi_1 = _to_dev_dtype((0.5 * f_int * g_blk[:, 0]) / (1.0 + tau), cdtype, dev)[:, None, None]
                 psi_list.append(psi_1)
                 continue
             sqrt_g = torch.sqrt(g_blk).to(torch.complex128)
@@ -1624,8 +1639,8 @@ class PatchMFBD:
                 m_inv = torch.linalg.inv(m_blk)
             ld_total = ld_total + 0.5 * f_int * ld_blk.sum()
             psi64 = (0.5 * f_int) * (sqrt_g[:, :, None] * m_inv.transpose(-2, -1) * sqrt_g[:, None, :])
-            psi_list.append(psi64.to(dtype=cdtype, device=dev))
-        return ld_total.to(dtype=rdtype, device=dev), psi_list
+            psi_list.append(_to_dev_dtype(psi64, cdtype, dev))
+        return _to_dev_dtype(ld_total, rdtype, dev), psi_list
 
     def _alias_gram_surrogate(self, psi_list: list[torch.Tensor], h_sl: torch.Tensor,
                               al_sl: torch.Tensor) -> torch.Tensor:
@@ -1922,7 +1937,7 @@ class PatchMFBD:
             if (do_modes and not self._ever_fitted_modes and float(self.modes.abs().max()) == 0.0
                     and (all_active_even or self.object_mode == 'point')):
                 dyn_seed, _ = _zero_mean_mode_seed(self.K, len(self.js), scale=1e-3)
-                m_seed = dyn_seed.to(dtype=modes_init.dtype, device=self.device)
+                m_seed = _to_dev_dtype(dyn_seed, modes_init.dtype, self.device)
                 if active_mask is not None:
                     m_seed = m_seed * active_mask[None, :]
                 modes_init = modes_init + m_seed
@@ -2005,7 +2020,7 @@ class PatchMFBD:
                         and modes.grad is not None and float(modes.grad.abs().max()) < 1e-9):
                     with torch.no_grad():
                         dyn_seed, _ = _zero_mean_mode_seed(self.K, len(self.js), scale=1e-3)
-                        m_seed = dyn_seed.to(dtype=modes.dtype, device=self.device)
+                        m_seed = _to_dev_dtype(dyn_seed, modes.dtype, self.device)
                         if active_mask is not None:
                             m_seed = m_seed * active_mask[None, :]
                         modes.add_(m_seed)
@@ -2058,10 +2073,10 @@ class PatchMFBD:
         a_stat_init = self.modes_static.clone()
         if do_modes and not self._ever_fitted_modes and float(self.modes.abs().max()) == 0.0:
             dyn_seed, stat_signs = _zero_mean_mode_seed(self.K, len(self.js), scale=1e-3)
-            m_seed = dyn_seed.to(dtype=z_init.dtype, device=self.device) * active_mask[None, :]
+            m_seed = _to_dev_dtype(dyn_seed, z_init.dtype, self.device) * active_mask[None, :]
             z_init = z_init + (m_seed @ self.L_noll_inv.T) * active_mask[None, :]
             if self.K > 1 and float(a_stat_init.abs().max()) == 0.0:
-                a_stat_init = a_stat_init + (1e-3 * stat_signs).to(dtype=a_stat_init.dtype, device=self.device) * active_mask
+                a_stat_init = a_stat_init + _to_dev_dtype(1e-3 * stat_signs, a_stat_init.dtype, self.device) * active_mask
 
         z_dyn = z_init.requires_grad_(do_modes)
         a_stat = a_stat_init.requires_grad_(do_modes)
